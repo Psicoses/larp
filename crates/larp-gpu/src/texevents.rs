@@ -4987,4 +4987,13 @@ mod tests {
         normal_q_bytes = normal_q_bytes.saturating_sub(freed);
         assert_eq!(normal_q_bytes, unrelated);
     }
+
+    #[test]
+    fn drop_for_release_handles_waiting_and_is_idempotent_when_already_dropped() {
+        let state = Mutex::new(Bytes::Waiting);
+        let settled = Condvar::new();
+        assert_eq!(drop_for_release(&state, &settled), Some(0));
+        assert!(matches!(*state.lock().unwrap(), Bytes::Dropped));
+        assert_eq!(drop_for_release(&state, &settled), None);
+    }
 }

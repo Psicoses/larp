@@ -175,21 +175,27 @@ fn blobs_switch(value: Option<&str>) -> bool {
     !value.map(str::trim).is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("off"))
 }
 
+/// Builds a byte slice from a raw blob pointer/length pair, returning empty on null/zero.
+///
+/// # Safety
+/// When `ptr` is non-null and `0 < len <= isize::MAX as usize`, `ptr` must point to `len`
+/// readable, initialized bytes valid for `'a`.
+unsafe fn raw_blob_bytes<'a>(ptr: *const u8, len: usize) -> &'a [u8] {
+    if ptr.is_null() || len == 0 || len > isize::MAX as usize {
+        &[]
+    } else {
+        // SAFETY: caller guarantees `ptr` is valid for `len` initialized bytes.
+        unsafe { std::slice::from_raw_parts(ptr, len) }
+    }
+}
+
 /// Extracts `blob`'s host bytes, returning empty when pointer or length is null/zero.
 ///
 /// # Safety
 /// `blob` must be a live COM blob returned by `GetCachedBlob()`.
 unsafe fn blob_bytes(blob: &windows::Win32::Graphics::Direct3D::ID3DBlob) -> &[u8] {
-    // SAFETY: caller ensures `blob` is live; null/zero pointers yield an empty slice.
-    unsafe {
-        let ptr = blob.GetBufferPointer().cast::<u8>();
-        let len = blob.GetBufferSize();
-        if ptr.is_null() || len == 0 {
-            &[]
-        } else {
-            std::slice::from_raw_parts(ptr, len)
-        }
-    }
+    // SAFETY: caller ensures `blob` is live; null/zero/oversize pointers yield an empty slice.
+    unsafe { raw_blob_bytes(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize()) }
 }
 
 /// Under vkd3d-proton, what it takes a cached blob by, as 16 hex digits:

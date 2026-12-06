@@ -475,7 +475,7 @@ fn castable_info(host: &crate::host::Host, desc: &D3D12_RESOURCE_DESC, casts: &[
     // SAFETY: one description, its one list of `count` formats, and a writable `info1`.
     let mut info =
         unsafe { device.GetResourceAllocationInfo3(0, 1, &desc1, Some(&count), Some(&list), Some(&mut info1)) };
-    if info.SizeInBytes == u64::MAX && desc1.Alignment != 0 {
+    if (info.SizeInBytes == u64::MAX || info.Alignment == 0) && desc1.Alignment != 0 {
         desc1.Alignment = 0;
         info1 = D3D12_RESOURCE_ALLOCATION_INFO1::default();
         // SAFETY: retry with default alignment if the explicit alignment was rejected.
@@ -518,10 +518,13 @@ mod tests {
     #[test]
     fn castable_query_alignment_normalizes_4k_on_wine() {
         assert_eq!(castable_query_alignment(0x1000, true), 0);
+        assert_eq!(castable_query_alignment(0xFFFF, true), 0);
         assert_eq!(castable_query_alignment(0x1_0000, true), 0x1_0000);
+        assert_eq!(castable_query_alignment(0x40_0000, true), 0x40_0000);
         assert_eq!(castable_query_alignment(0, true), 0);
         assert_eq!(castable_query_alignment(0x1000, false), 0x1000);
         assert_eq!(castable_query_alignment(0, false), 0);
         assert_eq!(castable_query_alignment(0x1_0000, false), 0x1_0000);
+        assert_eq!(castable_query_alignment(0x40_0000, false), 0x40_0000);
     }
 }

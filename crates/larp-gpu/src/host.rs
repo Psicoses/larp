@@ -7181,18 +7181,12 @@ impl Host {
             }
         };
         let mut first_list: Option<Small> = None;
-        if opt && runs.len() > 1 && !on_wine() {
+        if should_merge_copy_runs(opt, runs.len(), on_wine()) {
             let Some((lease, list)) = self.copy_list() else {
                 fail(format_args!("no list for the copy queue"));
             };
             if let Ok(list7) = list.cast::<ID3D12GraphicsCommandList7>() {
-                let copy_access = D3D12_BARRIER_ACCESS_COPY_DEST | D3D12_BARRIER_ACCESS_COPY_SOURCE;
-                let global = D3D12_GLOBAL_BARRIER {
-                    SyncBefore: D3D12_BARRIER_SYNC_COPY,
-                    SyncAfter: D3D12_BARRIER_SYNC_COPY,
-                    AccessBefore: copy_access,
-                    AccessAfter: copy_access,
-                };
+                let global = copy_run_global_barrier();
                 let group = D3D12_BARRIER_GROUP {
                     Type: D3D12_BARRIER_TYPE_GLOBAL,
                     NumBarriers: 1,
@@ -7200,7 +7194,7 @@ impl Host {
                 };
                 let mut local = [0u64; 2 * COPY_CLASSES];
                 // SAFETY: `list` is open on this thread's copy allocator; buffers
-                // stay live until `number` finishes; global COPY_DEST->COPY_DEST
+                // stay live until `number` finishes; global COPY_DEST|COPY_SOURCE
                 // enhanced barrier orders overlapping runs on a COPY queue.
                 let sent = unsafe {
                     crate::submitzones::host(|| -> windows::core::Result<()> {
@@ -10428,27 +10422,11 @@ impl Host {
             _ => resource,
         };
         let fallback;
-        let desc = match (resource.is_none(), desc) {
-            (true, Some(d)) if d.Format.0 == 0 || d.ViewDimension == D3D12_RTV_DIMENSION_UNKNOWN => {
-                fallback = if d.ViewDimension == D3D12_RTV_DIMENSION_UNKNOWN {
-                    D3D12_RENDER_TARGET_VIEW_DESC {
-                        Format: if d.Format.0 == 0 {
-                            DXGI_FORMAT_R8G8B8A8_UNORM
-                        } else {
-                            d.Format
-                        },
-                        ViewDimension: D3D12_RTV_DIMENSION_TEXTURE2D,
-                        Anonymous: Default::default(),
-                    }
-                } else {
-                    D3D12_RENDER_TARGET_VIEW_DESC {
-                        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
-                        ..*d
-                    }
-                };
-                Some(&fallback)
-            }
-            _ => desc,
+        let desc = if resource.is_none() {
+            fallback = null_rtv_desc(desc);
+            Some(&fallback)
+        } else {
+            desc
         };
         // SAFETY: a slot of this thread's heap and a live resource, or none
         // with a valid description (a typed null view).
@@ -10476,6 +10454,168 @@ impl Host {
                 .CreateDepthStencilView(resource, desc.map(|d| d as *const _), handle);
             handle
         }
+    }
+}
+
+fn should_merge_copy_runs(opt: bool, runs: usize, on_wine: bool) -> bool {
+    opt && runs > 1 && !on_wine
+}
+
+fn copy_run_global_barrier() -> D3D12_GLOBAL_BARRIER {
+    let copy_access = D3D12_BARRIER_ACCESS_COPY_DEST | D3D12_BARRIER_ACCESS_COPY_SOURCE;
+    D3D12_GLOBAL_BARRIER {
+        SyncBefore: D3D12_BARRIER_SYNC_COPY,
+        SyncAfter: D3D12_BARRIER_SYNC_COPY,
+        AccessBefore: copy_access,
+        AccessAfter: copy_access,
+    }
+}
+
+fn null_rtv_desc(desc: Option<&D3D12_RENDER_TARGET_VIEW_DESC>) -> D3D12_RENDER_TARGET_VIEW_DESC {
+    let default = D3D12_RENDER_TARGET_VIEW_DESC {
+        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        ViewDimension: D3D12_RTV_DIMENSION_TEXTURE2D,
+        Anonymous: Default::default(),
+    };
+    let Some(d) = desc else {
+        return default;
+    };
+    let valid_dim = (D3D12_RTV_DIMENSION_BUFFER.0..=D3D12_RTV_DIMENSION_TEXTURE3D.0)
+        .contains(&d.ViewDimension.0);
+    let format = if d.Format.0 == 0 {
+        DXGI_FORMAT_R8G8B8A8_UNORM
+    } else {
+        d.Format
+    };
+    if !valid_dim {
+        return D3D12_RENDER_TARGET_VIEW_DESC {
+            Format: format,
+            ..default
+        };
+    }
+    let mut out = D3D12_RENDER_TARGET_VIEW_DESC {
+        Format: format,
+        ..*d
+    };
+    // SAFETY: `out.ViewDimension` selects the active union variant.
+    unsafe {
+        match out.ViewDimension {
+            D3D12_RTV_DIMENSION_BUFFER if out.Anonymous.Buffer.NumElements == 0 => {
+                out.Anonymous.Buffer.NumElements = 1;
+            }
+            D3D12_RTV_DIMENSION_TEXTURE1DARRAY if out.Anonymous.Texture1DArray.ArraySize == 0 => {
+                out.Anonymous.Texture1DArray.ArraySize = 1;
+            }
+            D3D12_RTV_DIMENSION_TEXTURE2DARRAY if out.Anonymous.Texture2DArray.ArraySize == 0 => {
+                out.Anonymous.Texture2DArray.ArraySize = 1;
+            }
+            D3D12_RTV_DIMENSION_TEXTURE2DMSARRAY
+                if out.Anonymous.Texture2DMSArray.ArraySize == 0 =>
+            {
+                out.Anonymous.Texture2DMSArray.ArraySize = 1;
+            }
+            D3D12_RTV_DIMENSION_TEXTURE3D if out.Anonymous.Texture3D.WSize == 0 => {
+                out.Anonymous.Texture3D.WSize = 1;
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod wine_hardening_tests {
+    use super::*;
+
+    #[test]
+    fn copy_barrier_batch_requires_opt_multiple_runs_and_native_windows() {
+        assert!(should_merge_copy_runs(true, 2, false));
+        assert!(!should_merge_copy_runs(true, 1, false));
+        assert!(!should_merge_copy_runs(true, 0, false));
+        assert!(!should_merge_copy_runs(false, 2, false));
+        assert!(!should_merge_copy_runs(true, 2, true));
+    }
+
+    #[test]
+    fn copy_run_barrier_orders_both_copy_source_and_copy_dest() {
+        let g = copy_run_global_barrier();
+        assert_eq!(g.SyncBefore, D3D12_BARRIER_SYNC_COPY);
+        assert_eq!(g.SyncAfter, D3D12_BARRIER_SYNC_COPY);
+        let expected = D3D12_BARRIER_ACCESS_COPY_DEST | D3D12_BARRIER_ACCESS_COPY_SOURCE;
+        assert_eq!(g.AccessBefore, expected);
+        assert_eq!(g.AccessAfter, expected);
+    }
+
+    #[test]
+    fn null_rtv_desc_sanitizes_missing_or_unknown_fields() {
+        let from_none = null_rtv_desc(None);
+        assert_eq!(from_none.Format, DXGI_FORMAT_R8G8B8A8_UNORM);
+        assert_eq!(from_none.ViewDimension, D3D12_RTV_DIMENSION_TEXTURE2D);
+
+        let unknown_both = D3D12_RENDER_TARGET_VIEW_DESC {
+            Format: DXGI_FORMAT_UNKNOWN,
+            ViewDimension: D3D12_RTV_DIMENSION_UNKNOWN,
+            Anonymous: Default::default(),
+        };
+        let out = null_rtv_desc(Some(&unknown_both));
+        assert_eq!(out.Format, DXGI_FORMAT_R8G8B8A8_UNORM);
+        assert_eq!(out.ViewDimension, D3D12_RTV_DIMENSION_TEXTURE2D);
+
+        let unknown_dim = D3D12_RENDER_TARGET_VIEW_DESC {
+            Format: DXGI_FORMAT_R16G16B16A16_FLOAT,
+            ViewDimension: D3D12_RTV_DIMENSION_UNKNOWN,
+            Anonymous: D3D12_RENDER_TARGET_VIEW_DESC_0 {
+                Texture2D: D3D12_TEX2D_RTV {
+                    MipSlice: 3,
+                    PlaneSlice: 1,
+                },
+            },
+        };
+        let out = null_rtv_desc(Some(&unknown_dim));
+        assert_eq!(out.Format, DXGI_FORMAT_R16G16B16A16_FLOAT);
+        assert_eq!(out.ViewDimension, D3D12_RTV_DIMENSION_TEXTURE2D);
+        // SAFETY: ViewDimension was normalized to TEXTURE2D with zeroed Anonymous.
+        let tex2d = unsafe { out.Anonymous.Texture2D };
+        assert_eq!((tex2d.MipSlice, tex2d.PlaneSlice), (0, 0));
+
+        let unknown_fmt_zero_array = D3D12_RENDER_TARGET_VIEW_DESC {
+            Format: DXGI_FORMAT_UNKNOWN,
+            ViewDimension: D3D12_RTV_DIMENSION_TEXTURE2DARRAY,
+            Anonymous: D3D12_RENDER_TARGET_VIEW_DESC_0 {
+                Texture2DArray: D3D12_TEX2D_ARRAY_RTV {
+                    MipSlice: 1,
+                    FirstArraySlice: 2,
+                    ArraySize: 0,
+                    PlaneSlice: 0,
+                },
+            },
+        };
+        let out = null_rtv_desc(Some(&unknown_fmt_zero_array));
+        assert_eq!(out.Format, DXGI_FORMAT_R8G8B8A8_UNORM);
+        assert_eq!(out.ViewDimension, D3D12_RTV_DIMENSION_TEXTURE2DARRAY);
+        // SAFETY: ViewDimension is TEXTURE2DARRAY.
+        let arr = unsafe { out.Anonymous.Texture2DArray };
+        assert_eq!(
+            (arr.MipSlice, arr.FirstArraySlice, arr.ArraySize, arr.PlaneSlice),
+            (1, 2, 1, 0)
+        );
+
+        let valid = D3D12_RENDER_TARGET_VIEW_DESC {
+            Format: DXGI_FORMAT_R16G16B16A16_FLOAT,
+            ViewDimension: D3D12_RTV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D12_RENDER_TARGET_VIEW_DESC_0 {
+                Texture2D: D3D12_TEX2D_RTV {
+                    MipSlice: 2,
+                    PlaneSlice: 0,
+                },
+            },
+        };
+        let out = null_rtv_desc(Some(&valid));
+        assert_eq!(out.Format, DXGI_FORMAT_R16G16B16A16_FLOAT);
+        assert_eq!(out.ViewDimension, D3D12_RTV_DIMENSION_TEXTURE2D);
+        // SAFETY: ViewDimension is TEXTURE2D.
+        let tex2d = unsafe { out.Anonymous.Texture2D };
+        assert_eq!((tex2d.MipSlice, tex2d.PlaneSlice), (2, 0));
     }
 }
 
