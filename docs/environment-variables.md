@@ -39,6 +39,8 @@ The bundled `series-s.cmd` / `series-x.cmd` launchers clear inherited `LARP_*` v
 | `LARP_HAPTICS_GAIN_DB` | float dB | `8.0` | Gain in dB applied to the `PadHaptics` USB actuator stream. Also adjustable live (`0` to `+14 dB`) in `F10 → Controls`. |
 | `LARP_HAPTICS_LOG` | `0`, `1` | `0` | Logs `PadHaptics` mixer frame rates, drops, and peak levels every 5 seconds. |
 | `LARP_PAD_EFFECTS_LOG` | `0`, `1` | `0` | Logs PS5 R2 vehicle throttle notch state transitions. |
+| `LARP_SWITCH` | `0` | on | `0` stops reading Nintendo Switch Pro-style pads (Pro Controller, GameSir Nova in Switch mode) over HID. Only used when SDL3 is not loaded (`SDL3.dll` absent), as with the PlayStation HID readers. |
+| `LARP_SWITCH_IDS` | `vid:pid[,vid:pid]` (hex) | unset | Extra HID ids read as Switch Pro-style pads. |
 
 ### Display, HDR, Upscaling & Frame Generation
 | Variable | Values | Default | Description |
