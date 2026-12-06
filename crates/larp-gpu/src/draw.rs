@@ -1792,6 +1792,72 @@ fn meets(joined: &[(u64, u64)], (start, end): (u64, u64)) -> bool {
 }
 static DROPPED: AtomicU64 = AtomicU64::new(0);
 
+#[derive(Clone, Copy)]
+#[repr(usize)]
+enum GuardDrop {
+    IndexLenZero = 0,
+    MemoryDirectoryMissing = 1,
+    TableListMissing = 2,
+    StridesHeapMissing = 3,
+    ShiftsHeapMissing = 4,
+    NoZerosBuffer = 5,
+}
+
+static GUARD_DROPPED: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+static GUARD_DROPPED_LOGGED: AtomicU64 = AtomicU64::new(0);
+
+fn record_guard_drop_in(counters: &[AtomicU64; 6], reason: GuardDrop, message: &str) -> bool {
+    if counters[reason as usize].fetch_add(1, Ordering::Relaxed) == 0 {
+        tracing::warn!("{message}");
+    }
+    false
+}
+
+/// Records a guard-triggered draw/dispatch drop and logs `message` once on the first occurrence.
+fn record_guard_drop(reason: GuardDrop, message: &str) -> bool {
+    record_guard_drop_in(&GUARD_DROPPED, reason, message)
+}
+
+fn guard_drop_totals(counters: &[AtomicU64; 6]) -> [u64; 6] {
+    std::array::from_fn(|i| counters[i].load(Ordering::Relaxed))
+}
+
+/// Logs updated cumulative counts of guard-triggered draw drops when non-zero.
+pub(crate) fn report_guard_drops() {
+    let counts = guard_drop_totals(&GUARD_DROPPED);
+    let total: u64 = counts.iter().sum();
+    if total > 0 && GUARD_DROPPED_LOGGED.swap(total, Ordering::Relaxed) != total {
+        tracing::warn!(
+            total,
+            index_len_zero = counts[0],
+            memory_directory_missing = counts[1],
+            table_list_missing = counts[2],
+            strides_heap_missing = counts[3],
+            shifts_heap_missing = counts[4],
+            no_zeros_buffer = counts[5],
+            "draw: cumulative draws/dispatches dropped by binding guards"
+        );
+    }
+}
+
+#[cfg(test)]
+mod guard_drop_tests {
+    use super::*;
+
+    #[test]
+    fn guard_drop_logs_once_per_reason_and_tracks_cumulative_counts() {
+        let counters: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+        assert!(!record_guard_drop_in(&counters, GuardDrop::MemoryDirectoryMissing, "mem missing"));
+        assert!(!record_guard_drop_in(&counters, GuardDrop::MemoryDirectoryMissing, "mem missing"));
+        assert!(!record_guard_drop_in(&counters, GuardDrop::TableListMissing, "table missing"));
+        assert!(!record_guard_drop_in(&counters, GuardDrop::StridesHeapMissing, "strides missing"));
+        assert!(!record_guard_drop_in(&counters, GuardDrop::ShiftsHeapMissing, "shifts missing"));
+        assert!(!record_guard_drop_in(&counters, GuardDrop::IndexLenZero, "index len zero"));
+        assert!(!record_guard_drop_in(&counters, GuardDrop::NoZerosBuffer, "no zeros"));
+        assert_eq!(guard_drop_totals(&counters), [1, 2, 1, 1, 1, 1]);
+    }
+}
+
 /// Marks the last traced draw as not run on the host.
 #[cfg(feature = "diagnostics")]
 fn dropped(pipeline: usize) {
@@ -2914,7 +2980,10 @@ impl State {
             };
             let len = u64::from(v.size).min(shadow.left(v.address));
             if len == 0 {
-                return false;
+                return record_guard_drop(
+                    GuardDrop::IndexLenZero,
+                    "draw: dropped, clamped index buffer length is 0",
+                );
             }
             shadow.refresh(list, v.address, len, Ask::sized(Who::Index, len));
             let view = D3D12_INDEX_BUFFER_VIEW {
@@ -3172,8 +3241,10 @@ impl State {
                     if srv && slot == larp_shader::emit::SLOT_MEMORY {
                         // Ours: the directory of title memory by address.
                         let Some(m) = &memory else {
-                            once!("draw: dropped, directory of title memory missing");
-                            return false;
+                            return record_guard_drop(
+                                GuardDrop::MemoryDirectoryMissing,
+                                "draw: dropped, directory of title memory missing",
+                            );
                         };
                         // SAFETY: an open list; the directory lives as
                         // long as the process and the list holds it.
@@ -3199,8 +3270,10 @@ impl State {
                         // Ours: the stage's table lists, a one-view table of
                         // the scratch chunk that holds them.
                         let Some(handle) = list_view else {
-                            once!("draw: dropped, stage table list view missing");
-                            return false;
+                            return record_guard_drop(
+                                GuardDrop::TableListMissing,
+                                "draw: dropped, stage table list view missing",
+                            );
                         };
                         // SAFETY: an open list; the slot is in the bound
                         // view heap and the list holds the chunk.
@@ -3215,8 +3288,10 @@ impl State {
                             // as the heap the list holds.
                             Some(gpu) => unsafe { self.sent.set(list, compute, param, Arg::Srv, gpu) },
                             None => {
-                                once!("view heap: a shader picks buffers from one that is not set");
-                                return false;
+                                return record_guard_drop(
+                                    GuardDrop::StridesHeapMissing,
+                                    "view heap: a shader picks buffers from one that is not set",
+                                );
                             }
                         }
                         continue;
@@ -3229,8 +3304,10 @@ impl State {
                             // SAFETY: an open list; the list holds the table.
                             Some(gpu) => unsafe { self.sent.set(list, compute, param, Arg::Srv, gpu) },
                             None => {
-                                once!("view heap: a shader reads buffers through one that is not set");
-                                return false;
+                                return record_guard_drop(
+                                    GuardDrop::ShiftsHeapMissing,
+                                    "view heap: a shader reads buffers through one that is not set",
+                                );
                             }
                         }
                         continue;
@@ -3241,7 +3318,10 @@ impl State {
                         // A root view left unset is undefined: zeros.
                         let kind = if srv { Arg::Srv } else { Arg::Cbv };
                         if !root_at(&mut self.sent, list, kind, None, param, compute) {
-                            return false;
+                            return record_guard_drop(
+                                GuardDrop::NoZerosBuffer,
+                                "draw: dropped, root view zeros fallback buffer unavailable",
+                            );
                         }
                         continue;
                     };
@@ -3265,7 +3345,10 @@ impl State {
                         .filter(|gpu| gpu % 256 == 0);
                     let gpu = block.or_else(|| root_view(list, &mut self.memo, address, size));
                     if !root_at(&mut self.sent, list, Arg::Cbv, gpu, param, compute) {
-                        return false;
+                        return record_guard_drop(
+                            GuardDrop::NoZerosBuffer,
+                            "draw: dropped, root view zeros fallback buffer unavailable",
+                        );
                     }
                 }
             }
