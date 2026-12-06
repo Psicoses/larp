@@ -105,6 +105,12 @@ powershell -ExecutionPolicy Bypass -File tools\measure\Invoke-AB.ps1 -Config my-
 - Hitch counts (frames over 500 ms) are small numbers that vary from run to run: compare them run by run.
 - A warm cache hides first-time costs and a cold one exaggerates them; `ResetCache` keeps every run closer to the
   same point, but a baseline file that larp rewrites stays changed.
+- **The driver's shader cache is not reset.** `ResetCache` only puts back larp's own cache. The GPU driver keeps
+  its own compiled-shader cache (NVIDIA, AMD and Windows D3D12 caches), which these scripts do not clear, so a run
+  can still be faster or slower because of what an earlier run left there. Interleaving and several rounds spread
+  that out, but do not call a run "cold" unless you also cleared the driver cache yourself.
+- **No game assets in the scripts.** The scripts hold no title files or data: the game, `DataDir` and `CacheDir` are
+  always paths you pass in.
 - `LARP_STALL_S=1` in `Env` makes larp log what its threads wait for in any stall of a second or more, which
   tells a pipeline compile (`PipelineWait` / `PipelineMake`) from something else.
 
