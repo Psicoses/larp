@@ -36,6 +36,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
+Import-Module (Join-Path $here 'MeasureLib.psm1') -Force
 $cfg = Import-PowerShellDataFile $Config
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 $arms = if ($cfg.Order) { @($cfg.Order) } else { @($cfg.Arms.Keys | Sort-Object) }
@@ -43,36 +44,15 @@ $rounds = if ($cfg.Rounds) { [int]$cfg.Rounds } else { 3 }
 
 $cache = $cfg.Common.CacheDir
 $snapshot = Join-Path $OutDir 'cache-snapshot'
-$lists = 'created-pipelines.bin', 'created-shaders.bin', 'quad-pipelines.txt'
-$baseline = @{}
 if ($cfg.ResetCache) {
     if (-not $cache) { throw 'ResetCache needs Common.CacheDir' }
-    New-Item -ItemType Directory -Force -Path $snapshot | Out-Null
-    foreach ($f in $lists) { $p = Join-Path $cache "pipelines\$f"; if (Test-Path $p) { Copy-Item $p $snapshot -Force } }
-    foreach ($item in @(Get-ChildItem (Join-Path $cache 'pipelines'), (Join-Path $cache 'shaders') -Recurse -File -ErrorAction SilentlyContinue)) {
-        $baseline[$item.FullName] = $true
-    }
-    $since = Get-Date
-}
-function Reset-Cache {
-    foreach ($f in $lists) {
-        $p = Join-Path $snapshot $f
-        $cur = Join-Path $cache "pipelines\$f"
-        if (Test-Path $p) { Copy-Item $p $cur -Force }
-        elseif (Test-Path $cur) { Remove-Item $cur -Force }
-    }
-    $all = @(Get-ChildItem (Join-Path $cache 'pipelines'), (Join-Path $cache 'shaders') -Recurse -File -ErrorAction SilentlyContinue |
-        Where-Object { $lists -notcontains $_.Name })
-    $newer = @($all | Where-Object { -not $baseline.ContainsKey($_.FullName) })
-    $newer | Remove-Item -Force
-    $changed = @($all | Where-Object { $baseline.ContainsKey($_.FullName) -and $_.LastWriteTime -gt $since })
-    Write-Output "cache: lists restored, $($newer.Count) new files removed, $($changed.Count) baseline files changed (left in place)"
+    $baseline = Save-CacheBaseline -CacheDir $cache -Snapshot $snapshot
 }
 
 for ($round = 1; $round -le $rounds; $round++) {
     for ($i = 0; $i -lt $arms.Count; $i++) {
         $arm = $arms[($i + $round - 1) % $arms.Count]
-        if ($cfg.ResetCache) { Reset-Cache }
+        if ($cfg.ResetCache) { Reset-LarpCache -CacheDir $cache -Snapshot $snapshot -Baseline $baseline }
         $run = @{} + $cfg.Common
         foreach ($k in $cfg.Arms[$arm].Keys) { if ($k -ne 'Env') { $run[$k] = $cfg.Arms[$arm][$k] } }
         $run.Env = @{} + $(if ($cfg.Common.Env) { $cfg.Common.Env } else { @{} })
@@ -83,5 +63,5 @@ for ($round = 1; $round -le $rounds; $round++) {
         try { & (Join-Path $here 'Measure-Scene.ps1') @run } catch { Write-Output "$arm-$round`: $_" }
     }
 }
-if ($cfg.ResetCache) { Reset-Cache }
+if ($cfg.ResetCache) { Reset-LarpCache -CacheDir $cache -Snapshot $snapshot -Baseline $baseline }
 & (Join-Path $here 'Compare-Runs.ps1') -OutDir $OutDir -Arms $arms

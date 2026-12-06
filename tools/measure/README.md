@@ -12,7 +12,7 @@ Windows only. Nothing from the title is in this folder: you supply the game, a s
 | `Invoke-AB.ps1` | Several builds or settings ("arms"), interleaved over rounds, with a cache reset before each run; then `Compare-Runs.ps1`. |
 | `Compare-Runs.ps1` | Per-run table, per-arm means, and each arm's difference from the first, with differences under 5 % marked as noise. |
 | `RestrictedToken.cs` | Used by `-Restricted`: starts larp at medium integrity (no admin rights) from an elevated shell: with the same user's unelevated desktop-shell token, or a restricted copy of the caller's token where there is none. |
-| `analyze.py` | Optional, standalone (Python 3.10+, stdlib only): turns one run's summary, CSV and log into a redacted, schema-checked `report.json` + `summary.md`. |
+| `MeasureLib.psm1` | What the scripts decide without the title running: whether a run counts, and the cache reset between runs. Checked by `tests\Test-MeasureLib.ps1`. |
 
 ## What you need
 
@@ -61,8 +61,8 @@ and its busy threads (process CPU time over wall time). A run is `valid` only if
 or a load does not count: that is the check that catches a run measuring the wrong thing.
 
 The summary also records the resolved `larp` path, the effective `Env`, `measure_sec`, the PresentMon
-version/exit code and the title exit code. Those paths and variables are useful to the analyzer but should not be
-pasted into an issue; use `analyze.py` for the redacted report.
+version/exit code and the title exit code. Those paths and variables can name your user and folders: check them
+before pasting a summary into an issue.
 
 ## Comparing builds or settings
 
@@ -114,28 +114,11 @@ powershell -ExecutionPolicy Bypass -File tools\measure\Invoke-AB.ps1 -Config my-
 - `LARP_STALL_S=1` in `Env` makes larp log what its threads wait for in any stall of a second or more, which
   tells a pipeline compile (`PipelineWait` / `PipelineMake`) from something else.
 
-## Reporting
+## Tests
 
-`analyze.py` (optional, Python 3.10+, standard library only) checks one run's evidence and writes a redacted
-`<tag>.report.json` (schema `larp-measure-report@1`, see `report.schema.json`) plus a short `<tag>.summary.md`
-that is safe to review before attaching. It never starts the title; identity hashes come only from paths you pass.
+The checks that do not need the title, a GPU or PresentMon (which runs count, including black-screen, menu, crash
+and no-capture runs, and the cache reset, including a file it cannot remove or restore):
 
 ```powershell
-python tools\measure\analyze.py --summary measure-out\main-1.summary.json `
-  --scene-id town --measure-sec 300 --presentmon-exit 0 `
-  --game D:\game\<title>.exe --save D:\larp-measure\data\<title id>\saves\<save> `
-  --presentmon C:\tools\PresentMon.exe
+powershell -NoProfile -ExecutionPolicy Bypass -File tools\measure\tests\Test-MeasureLib.ps1
 ```
-
-The CSV and log are inferred beside the summary (`--csv` / `--log` override). PresentMon v2 (`TimeInMs` /
-`CPUStartTimeInMs` / `CPUStartTime`), v1 (`TimeInSeconds`) and older CSVs are all read; without a usable time
-column the duration is the sum of the frame gaps. Exit code and `status`:
-
-- **pass (0)** — summary `valid`, usable PresentMon capture, recognized log, no crash or device removal,
-  log not stale, full timing versus `--measure-sec`.
-- **fail (1)** — a confirmed crash or GPU device removal in the log or exit code.
-- **inconclusive (2)** — the evidence does not support a verdict: unreadable/invalid summary, black/menu
-  run, missing or unusable CSV/log, unknown or stale log, incomplete timing, non-zero PresentMon exit.
-
-Usernames, absolute paths, hostnames, e-mails and IPs are stripped from the report; version fields and
-hashes are kept. Metrics are observations, not gates. Tests: `python -m unittest discover -s tools/measure/tests -v`.

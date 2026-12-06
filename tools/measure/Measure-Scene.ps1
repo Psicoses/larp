@@ -54,6 +54,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
+Import-Module (Join-Path $here 'MeasureLib.psm1') -Force
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 $log = Join-Path $OutDir "$Tag.log"
 $csv = Join-Path $OutDir "$Tag.presentmon.csv"
@@ -260,13 +261,8 @@ foreach ($k in 'card_vram_mb', 'process_vram_mb', 'working_set_mb', 'busy_thread
     $v = @($samples | Where-Object { $null -ne $_.$k } | ForEach-Object { [double]$_.$k } | Sort-Object)
     if ($v.Count) { $summary[$k] = [ordered]@{ min = $v[0]; median = (Get-Percentile $v 50); max = $v[-1] } }
 }
-$summary.reason = ''
-if ($exitedEarly) { $summary.reason = 'larp.exe exited during the measurement' }
-elseif (-not (Test-Path $csv)) { $summary.reason = 'no PresentMon capture' }
-elseif (-not $gaps.Count -or $seconds -le 0) { $summary.reason = 'no usable frames in the PresentMon capture' }
-elseif ($samples.Count -eq 0 -or $withPicture * 2 -le $samples.Count) {
-    $summary.reason = "a picture in $withPicture of $($samples.Count) samples (black, flat, menu or loading)"
-}
+$summary.reason = Get-RunVerdict -ExitedEarly $exitedEarly -HasCapture (Test-Path $csv) -FrameCount $gaps.Count `
+    -Seconds $seconds -Samples $samples.Count -WithPicture $withPicture
 $summary.valid = $summary.reason -eq ''
 Save-Summary
 Write-Output ("{0}: valid={1} fps={2} median={3} ms p99={4} ms >500ms={5} max={6} ms {7}" -f $Tag, $summary.valid, $summary.fps, $summary.median_ms, $summary.p99_ms, $summary.frames_over_500ms, $summary.max_ms, $summary.reason)
