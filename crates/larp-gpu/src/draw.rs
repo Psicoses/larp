@@ -1962,7 +1962,10 @@ fn refresh_root_srv(list: &HostList, shadow: &std::sync::Arc<crate::shadow::Shad
 /// or falls back to `crate::shadow::zeros` when `gpu` is `None`. False if unavailable.
 fn root_at(sent: &mut Sent, list: &HostList, kind: Arg, gpu: Option<u64>, param: u32, compute: bool) -> bool {
     let Some(gpu) = gpu.or_else(crate::shadow::zeros) else {
-        return false;
+        return record_guard_drop(
+            GuardDrop::NoZerosBuffer,
+            "draw: dropped, root view zeros fallback buffer unavailable",
+        );
     };
     // SAFETY: an open list; the address is in a buffer the list holds, or
     // in the buffer of zeros, which lives as long as the process.
@@ -3324,10 +3327,7 @@ impl State {
                         // A root view left unset is undefined: zeros.
                         let kind = if srv { Arg::Srv } else { Arg::Cbv };
                         if !root_at(&mut self.sent, list, kind, None, param, compute) {
-                            return record_guard_drop(
-                                GuardDrop::NoZerosBuffer,
-                                "draw: dropped, root view zeros fallback buffer unavailable",
-                            );
+                            return false;
                         }
                         continue;
                     };
@@ -3351,10 +3351,7 @@ impl State {
                         .filter(|gpu| gpu % 256 == 0);
                     let gpu = block.or_else(|| root_view(list, &mut self.memo, address, size));
                     if !root_at(&mut self.sent, list, Arg::Cbv, gpu, param, compute) {
-                        return record_guard_drop(
-                            GuardDrop::NoZerosBuffer,
-                            "draw: dropped, root view zeros fallback buffer unavailable",
-                        );
+                        return false;
                     }
                 }
             }
