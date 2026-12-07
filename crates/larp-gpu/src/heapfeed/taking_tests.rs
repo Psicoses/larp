@@ -271,6 +271,82 @@ fn a_late_taker_keeps_its_place_before_a_later_announcement() {
     assert_eq!(sent(&upload, &queued[1]), [3; 64]);
 }
 
+/// The copies run on `card` in the queue's order, as the copy queue runs them.
+fn run(card: &mut [u8], upload: &Upload, queued: &[Queued]) {
+    for q in queued {
+        card[q.at as usize..][..q.len as usize].copy_from_slice(&sent(upload, q));
+    }
+}
+
+/// A copy stopped half way through its bytes while another thread writes over
+/// part of its range and past it. The stopped copy is no snapshot: its second
+/// half has the new bytes. The card has the title's bytes all the same once
+/// the copies have run in their order, whether the second write is announced
+/// and taken while the first copy is stopped (one drain has both), or only
+/// after a drain has sent the first copy with part of it.
+#[test]
+fn a_write_during_a_stopped_copy_ends_whole_on_the_card() {
+    for announced_meanwhile in [true, false] {
+        let feed = Mutex::new(Feed::new());
+        let unfinished = Unfinished::new();
+        let title = title(96, 1);
+        let write = |from: usize, to: usize, byte: u8| title[from..to].iter().for_each(|b| b.store(byte, SeqCst));
+        let (made, upload) = fake::arena();
+        let mut card = vec![1u8; 96];
+        let announce = || {
+            let mut held = feed.lock().unwrap();
+            let owed = queue(&mut held, &title, 16, 96, None).ok().unwrap();
+            let taking = unfinished.begin(&mut held, owed);
+            drop(held);
+            taking.take();
+        };
+
+        write(0, 64, 2);
+        let mut held = feed.lock().unwrap();
+        let owed = queue(&mut held, &title, 0, 64, Some(made)).ok().unwrap();
+        let first = unfinished.begin(&mut held, owed);
+        drop(held);
+        first.take_by(|src, dst, len| {
+            take(src, dst, len / 2);
+            // Stopped here, its place taken and bytes [0, 32) read, until the
+            // other thread is done.
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    write(16, 96, 3);
+                    if announced_meanwhile {
+                        announce();
+                    }
+                });
+            });
+            assert_eq!(unfinished.0.load(SeqCst), 1);
+            // SAFETY: the second half of the piece.
+            take(src + len / 2, unsafe { dst.add(len / 2) }, len - len / 2);
+        });
+
+        let queued = feed.lock().unwrap().drain(&unfinished, Vec::new(), 0);
+        // Old bytes, then new ones: what it read when it read it.
+        let first = sent(&upload, &queued[0]);
+        assert_eq!((queued[0].at, queued[0].len), (0, 64));
+        assert_eq!((&first[..32], &first[32..]), (&[2; 32][..], &[3; 32][..]));
+        run(&mut card, &upload, &queued);
+        if announced_meanwhile {
+            assert_eq!(queued.len(), 2);
+        } else {
+            assert_eq!(queued.len(), 1);
+            announce();
+            let queued = feed.lock().unwrap().drain(&unfinished, Vec::new(), 0);
+            assert_eq!(queued.len(), 1);
+            assert_eq!((queued[0].at, queued[0].len), (16, 80));
+            assert_eq!(sent(&upload, &queued[0]), [3; 80]);
+            run(&mut card, &upload, &queued);
+        }
+        // [0, 16) of the first write, which the second does not cover; the
+        // rest of the second.
+        assert_eq!((&card[..16], &card[16..]), (&[2; 16][..], &[3; 80][..]));
+        assert!(card.iter().zip(&title).all(|(c, t)| *c == t.load(SeqCst)));
+    }
+}
+
 /// Two announcements that touch, joined into one copy, the first one's bytes
 /// still being taken: a drain waits for them, the copy has both, and both
 /// pieces stop waiting in the arena, which is then given back.

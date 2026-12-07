@@ -217,6 +217,14 @@ struct Heap {
 /// Who takes copies from the queue first waits, under the lock, for the
 /// bytes still being taken ([`UNFINISHED`]).
 ///
+/// A copy is not a snapshot of its range at the announcement, and was not one
+/// when the bytes were taken under this lock: the title's threads write their
+/// memory without it, so a copy can hold part of a write made meanwhile and
+/// not announced yet. What counts is the card buffer once the copies have run
+/// in the queue's order: that write is announced after it is made, so its own
+/// copy has a later place, reads all of it, and goes over what an earlier
+/// copy took of it. Bytes it does not cover are the earlier copy's.
+///
 /// The lock protects what the feed holds; the host's calls that make memory
 /// (upload memory, `crate::staging`) are made with no lock held, since every
 /// submission takes this lock ([`send`]). Where a range needs upload memory
