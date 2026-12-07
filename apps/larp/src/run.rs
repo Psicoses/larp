@@ -735,13 +735,22 @@ mod prompt_style_tests {
 
     #[test]
     fn mouse_and_keyboard_asked_for_shows_key_caps_even_with_pads() {
-        assert_eq!(pick_prompt_style(ControlsMode::Mnk, || true), Some(Style::KeyCaps));
+        assert_eq!(
+            pick_prompt_style(ControlsMode::Mnk, || true),
+            Some(Style::KeyCaps)
+        );
     }
 
     #[test]
     fn playstation_pad_shows_playstation_symbols() {
-        assert_eq!(pick_prompt_style(ControlsMode::Auto, || true), Some(Style::PlayStation));
-        assert_eq!(pick_prompt_style(ControlsMode::Pad, || true), Some(Style::PlayStation));
+        assert_eq!(
+            pick_prompt_style(ControlsMode::Auto, || true),
+            Some(Style::PlayStation)
+        );
+        assert_eq!(
+            pick_prompt_style(ControlsMode::Pad, || true),
+            Some(Style::PlayStation)
+        );
     }
 
     #[test]
@@ -753,7 +762,10 @@ mod prompt_style_tests {
     fn auto_without_playstation_pad_shows_key_caps() {
         // Also with an XInput pad connected: a virtual one (Steam Input,
         // remappers) does not mean the player is on a gamepad.
-        assert_eq!(pick_prompt_style(ControlsMode::Auto, || false), Some(Style::KeyCaps));
+        assert_eq!(
+            pick_prompt_style(ControlsMode::Auto, || false),
+            Some(Style::KeyCaps)
+        );
     }
 
     #[test]
