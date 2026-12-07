@@ -266,6 +266,8 @@ const PAGES_64K: u32 = PAGES_2M | PAGES_64K_BIT;
 /// The host's protection constants and `PAGE_GUARD`. Above them the console
 /// adds GPU access bits (0x800-0x40000). Write-combining and uncached are
 /// dropped too: our GPU side reads this memory through the CPU.
+const HOST_PROTECTION: u32 = 0x1ff;
+
 /// Sanitizes a host page protection for `MapViewOfFile3` / `VirtualAlloc`:
 /// strips `PAGE_GUARD` and falls back `0` or `PAGE_NOACCESS` to `PAGE_READWRITE`,
 /// because `MapViewOfFile3` rejects `PAGE_NOACCESS` and `PAGE_GUARD` with
@@ -277,8 +279,6 @@ fn view_protect(protect: u32) -> u32 {
         p => p,
     }
 }
-
-const HOST_PROTECTION: u32 = 0x1ff;
 /// XMem flags of memory both processors reach: all of ours.
 const GRAPHICS: u64 = 3;
 /// XMem flag bit of 32-bit graphics memory.
@@ -377,13 +377,13 @@ pub extern "system" fn XMemVirtualAlloc(
     let explicit_mapping = flags & MAPPABLE != 0;
     let clustered = explicit_mapping && kind & PAGES_64K == PAGES_2M && kind & MEM_COMMIT == 0;
     let (base, size) = if clustered {
-        let aligned = (base as usize) & !(CLUSTER_SIZE - 1);
-        let Some(size) = size.checked_add(base as usize - aligned)
-            .and_then(|len| len.checked_next_multiple_of(CLUSTER_SIZE)).filter(|_| size != 0)
-        else {
+        if !(base as usize).is_multiple_of(CLUSTER_SIZE) {
+            return invalid_mapping();
+        }
+        let Some(size) = size.checked_next_multiple_of(CLUSTER_SIZE).filter(|_| size != 0) else {
             return invalid_mapping();
         };
-        (aligned as *mut c_void, size)
+        (base, size)
     } else {
         (base, size)
     };

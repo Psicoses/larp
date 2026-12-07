@@ -222,3 +222,58 @@ fn noaccess_and_guard_protections_map_with_sanitized_view_protection() {
 
     assert_ne!(XMemFreePhysicalPages(page.len(), page.as_ptr()), 0);
 }
+
+#[test]
+fn misaligned_explicit_clustered_base_is_rejected_without_claiming_lower_range() {
+    let ordinary = allocate::<1>(XMEM_CPU);
+
+    // Reserve a 2 MiB-aligned 4 MiB placeholder and keep the lower 2 MiB as a
+    // 64 KiB read-write reservation.
+    let outer = XMemVirtualAlloc(
+        std::ptr::null_mut(),
+        2 * CLUSTER,
+        MEM_RESERVE | MEM_2MB_PAGES,
+        XMEM_CPU | XMEM_MAPPABLE,
+        PAGE_READONLY,
+    );
+    assert!(!outer.is_null());
+    assert_eq!(outer as usize % CLUSTER, 0);
+    // SAFETY: split the lower 2 MiB sub-range of `outer`.
+    assert_ne!(unsafe { VirtualFree(outer, CLUSTER, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) }, 0);
+    assert_eq!(
+        XMemVirtualAlloc(
+            outer,
+            CLUSTER,
+            MEM_REPLACE_PLACEHOLDER | MEM_64K_PAGES,
+            XMEM_CPU | XMEM_MAPPABLE,
+            PAGE_READWRITE,
+        ),
+        outer
+    );
+
+    // A misaligned explicit base inside the lower 2 MiB must be rejected with
+    // ERROR_INVALID_PARAMETER instead of rounding down to `outer`.
+    let misaligned = outer.wrapping_byte_add(PAGE);
+    for kind in [MEM_RESERVE | MEM_2MB_PAGES, MEM_REPLACE_PLACEHOLDER | MEM_2MB_PAGES] {
+        let got = XMemVirtualAlloc(
+            misaligned,
+            CLUSTER,
+            kind,
+            XMEM_CPU | XMEM_MAPPABLE,
+            PAGE_READONLY,
+        );
+        assert!(got.is_null(), "misaligned base must fail for kind={kind:#x}");
+        // SAFETY: reading thread-local Win32 error set by `XMemVirtualAlloc`.
+        assert_eq!(unsafe { GetLastError() }, ERROR_INVALID_PARAMETER);
+    }
+
+    // The lower 2 MiB reservation must still have its original 64 KiB read-write
+    // metadata untouched.
+    assert_eq!(XMemMapPhysicalPages(outer, 1, ordinary.as_ptr()), outer);
+    let info = query(outer);
+    assert_eq!((info.State, info.Protect), (MEM_COMMIT, PAGE_READWRITE));
+
+    assert_eq!(XMemMapPhysicalPages(outer, 1, std::ptr::null()), outer);
+    release_placeholder(outer, 2 * CLUSTER);
+    assert_ne!(XMemFreePhysicalPages(ordinary.len(), ordinary.as_ptr()), 0);
+}
