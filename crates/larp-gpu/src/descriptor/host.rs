@@ -2460,13 +2460,6 @@ pub(super) fn shifts_line(frames: f64) {
     );
 }
 
-/// Whether the host accepts a buffer view with these fields of a buffer of
-/// `width` bytes. It removes the device for one it does not (view creation
-/// returns nothing), and the console is laxer: the title's heap holds
-/// views past their memory's end, of no elements, of typeless formats
-/// without the raw flag, with strides the host has no structured buffers
-/// for. Since every buffer view of the heap is made for shaders that pick
-/// them by index, one such view ended the run.
 /// Maximum end byte offset for element-placed buffer SRVs on Microsoft's
 /// D3D12 runtime (`crate::byteviews`: measured on D3D12Core 10.0.26100.9278
 /// and Agility SDK 1.620.2, where views ending at `0xFFFFFFC0` succeed and
@@ -2497,6 +2490,13 @@ fn raw_buffer_elements(
     (len / 4).min(avail).min(u64::from(u32::MAX)) as u32
 }
 
+/// Whether the host accepts a buffer view with these fields of a buffer of
+/// `width` bytes. It removes the device for one it does not (view creation
+/// returns nothing), and the console is laxer: the title's heap holds
+/// views past their memory's end, of no elements, of typeless formats
+/// without the raw flag, with strides the host has no structured buffers
+/// for. Since every buffer view of the heap is made for shaders that pick
+/// them by index, one such view ended the run.
 fn buffer_view_ok(
     format: DXGI_FORMAT,
     first: u64,
