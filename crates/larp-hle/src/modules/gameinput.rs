@@ -60,18 +60,6 @@ pub fn stop_playstation_rumble() -> bool {
     }
 }
 
-/// Whether a Nintendo Switch Pro-style pad (a Pro Controller, or a pad such as
-/// the GameSir Nova in its Switch mode) is connected over HID.
-#[cfg(windows)]
-pub fn switch_pad_present() -> bool {
-    switch::present()
-}
-
-#[cfg(not(windows))]
-pub fn switch_pad_present() -> bool {
-    false
-}
-
 /// Whether an XInput pad (an Xbox pad, or one a remapper shows as one) is in
 /// any of the four slots right now. Asked once at start for the prompt style:
 /// an empty slot can take up to ~67 ms to answer.

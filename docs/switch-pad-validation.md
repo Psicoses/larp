@@ -40,8 +40,9 @@ Switch pad stick calibration id=4611686018427387904 left="user" right="factory" 
 
 ## Checklist for one pad and connection
 
-1. Put the pad in Switch mode (GameSir Nova), connect it, close Steam and BetterJoy, and start
-   `series-s.cmd` without `SDL3.dll` beside `larp.exe` (with it, SDL reads the pad instead).
+1. Put the pad in Switch mode (GameSir Nova), connect it, close Steam and BetterJoy, set
+   `LARP_SWITCH=1`, and start `series-s.cmd` without `SDL3.dll` beside `larp.exe` (with it, SDL
+   reads the pad instead).
 2. `logs\play.log` has `Switch pad connected` and, within a few seconds, `Switch pad stick
    calibration` with `left=` and `right=` set to `"user"`, `"factory"` or `"default"`.
    `"default"` means the pad did not answer the calibration read or has none stored: say so below.
@@ -61,9 +62,10 @@ below, with the pad's firmware or revision if it shows one, the larp build, and 
 
 ## Reading a pad without the game
 
-With the pad connected, `cargo test -p larp-hle live_switch_pad -- --ignored --nocapture` prints the
-connection and calibration log lines, the range of each stick and trigger over the sampling time and
-the buttons seen. `SWITCH_PROBE_SECONDS=30` gives time to move everything;
+With the pad connected and `LARP_SWITCH=1` set,
+`cargo test -p larp-hle live_switch_pad -- --ignored --nocapture` prints the connection and
+calibration log lines, each button and trigger press as it happens, the range of each stick and
+trigger over the sampling time and the buttons seen. `SWITCH_PROBE_SECONDS=30` gives time to move everything;
 `LARP_SWITCH_DEADZONE=0.1` applies the dead zone as in the game.
 
 ## Environment overrides: when they are removed or promoted
@@ -72,7 +74,7 @@ The four controls exist because the reader has not been proven on enough pads. E
 
 | Variable | Plan | When |
 |---|---|---|
-| `LARP_SWITCH` | Remove (the reader stays on) | After all four rows above are validated and one release has shipped with no report of the reader breaking another pad. |
+| `LARP_SWITCH` | Turn on by default, later remove | Default on once all four rows above are validated; removed after one release on by default with no report of the reader breaking another pad. |
 | `LARP_SWITCH_CALIBRATION` | Remove (calibration is always read) | Same condition. If a pad is found that misbehaves on the read, it is skipped by id in code instead. |
 | `LARP_SWITCH_DEADZONE` | Promote to a `controls.ini` key if testers need it; otherwise remove | Decided once the four rows are filled: promoted if any pad drifts with its stored calibration. |
 | `LARP_SWITCH_IDS` | Remove, moving reported ids into the built-in list | After the release that follows the four validated rows; until then it is how a new pad is reported. |

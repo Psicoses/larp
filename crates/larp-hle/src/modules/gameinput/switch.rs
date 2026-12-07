@@ -29,7 +29,8 @@
 //! `LARP_SWITCH_CALIBRATION=0` skips the request. `LARP_SWITCH_DEADZONE=<0..0.5>`
 //! adds a radial dead zone (default 0, none). Not done: motion and HD rumble.
 //!
-//! `LARP_SWITCH=0` reads no such pad. `LARP_SWITCH_IDS=vid:pid[,vid:pid]`
+//! The reader is off unless `LARP_SWITCH=1`, until more pads and USB have
+//! been tried (`docs/switch-pad-validation.md`). `LARP_SWITCH_IDS=vid:pid[,vid:pid]`
 //! (hex) adds pads that speak this protocol under other ids.
 //!
 //! With `SDL3.dll` beside the executable SDL reads these pads itself
@@ -93,22 +94,17 @@ pub(super) fn in_path(path: &str) -> bool {
     known(vendor, product)
 }
 
-/// `LARP_SWITCH`: 0 reads no Switch pad.
+/// `LARP_SWITCH`: 1 reads Switch pads; off otherwise.
 #[cfg(windows)]
 pub(super) fn enabled() -> bool {
     static ENABLED: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var("LARP_SWITCH").as_deref() != Ok("0"));
+        std::sync::LazyLock::new(|| asked(std::env::var("LARP_SWITCH").ok().as_deref()));
     *ENABLED
 }
 
-/// Whether a Switch pad is connected, read from the HID device paths
-/// alone, without opening one: the runner picks the prompt style with it.
-#[cfg(windows)]
-pub(super) fn present() -> bool {
-    enabled()
-        && super::playstation::hid_paths()
-            .iter()
-            .any(|path| in_path(&String::from_utf16_lossy(path)))
+/// Whether a `LARP_SWITCH` value turns the reader on.
+fn asked(value: Option<&str>) -> bool {
+    value.map(str::trim) == Some("1")
 }
 
 /// The report id of the standard full input report.
@@ -862,6 +858,14 @@ mod tests {
     }
 
     #[test]
+    fn the_reader_is_off_unless_asked_for() {
+        assert!(!asked(None));
+        assert!(!asked(Some("0")));
+        assert!(!asked(Some("")));
+        assert!(asked(Some("1")));
+    }
+
+    #[test]
     fn spi_read_requests_carry_address_and_length() {
         let r = spi_read(5, 0x603D, 18, 49);
         assert_eq!((r[0], r[1], r[10]), (0x01, 5, 0x10));
@@ -1019,7 +1023,8 @@ mod tests {
     /// Reads a real, connected Switch pad and prints what the reader made of it: the log
     /// lines (connection, which calibration it used), how far each stick and trigger moved
     /// and which buttons were seen. 6 s of samples, or `SWITCH_PROBE_SECONDS`.
-    /// `LARP_SWITCH_DEADZONE` applies as in the game. Run it with the pad connected:
+    /// `LARP_SWITCH_DEADZONE` applies as in the game. Run it with the pad connected
+    /// and `LARP_SWITCH=1`:
     /// `cargo test -p larp-hle live_switch_pad -- --ignored --nocapture`.
     #[cfg(windows)]
     #[test]
@@ -1035,6 +1040,7 @@ mod tests {
             .and_then(|v| v.parse::<u64>().ok())
             .unwrap_or(6);
         // Up to 20 s for the pad to start reporting, then the sampling time.
+        assert!(enabled(), "set LARP_SWITCH=1");
         let give_up = Instant::now() + Duration::from_secs(20);
         while pads().is_empty() {
             assert!(
