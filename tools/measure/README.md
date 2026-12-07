@@ -59,7 +59,12 @@ The summary (`<tag>.summary.json`) has average fps, median / p95 / p99 / longest
 250 / 500 / 1000 ms (hitches), and min / median / max of the card's VRAM, the title's own VRAM, its working set
 and its busy threads (process CPU time over wall time). A run is `valid` only if most samples show a picture
 (luma standard deviation of the window >= `-MinLumaSd`) while the title draws the world. A black screen, a menu
-or a load does not count: that is the check that catches a run measuring the wrong thing.
+or a load does not count: that is the check that catches a run measuring the wrong thing. Nor does a run where
+PresentMon exited with an error or had to be killed, or whose capture covers less than 95 % of `-MeasureSec`.
+
+Whatever happens once the title has started, the script stops it, PresentMon and the `PresentMon` ETW session
+before it returns, and throws if the title is still running. `Invoke-AB.ps1` stops the whole batch, rather than
+resetting the cache, if a `larp` or PresentMon process is still running before a run.
 
 The summary also records the resolved `larp` path, the effective `Env`, `measure_sec`, the PresentMon
 version/exit code and the title exit code. Those paths and variables can name your user and folders: check them

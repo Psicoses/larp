@@ -133,6 +133,7 @@ function Invoke-Steps([string]$text) {
 function Stop-Larp {
     Get-Process larp -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $Larp } | Stop-Process -Force
     for ($i = 0; $i -lt 60 -and (Get-Process larp -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $Larp }); $i++) { Start-Sleep 1 }
+    if (Get-Process larp -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $Larp }) { throw 'larp.exe is still running 60 s after it was stopped' }
 }
 
 # The launch: a .cmd that sets the environment and redirects larp's output, so the process (restricted or not)
@@ -165,66 +166,75 @@ for ($i = 0; $i -lt 60 -and -not $script:proc; $i++) {
 $summary = [ordered]@{ tag = $Tag; larp = $Larp; console = $Console; env = $vars; extra_args = $ExtraArgs; measure_sec = $MeasureSec; presentmon_version = $pmVersion; valid = $false; reason = '' }
 function Save-Summary { $summary | ConvertTo-Json -Depth 4 | Set-Content $summaryFile -Encoding utf8 }
 if (-not $script:proc) { $summary.reason = 'larp.exe did not start'; Save-Summary; throw $summary.reason }
-if ($Restricted) {
-    $summary.integrity = '0x{0:x}' -f [LarpRestricted]::Integrity($script:proc.Handle)
-    if ($summary.integrity -ne '0x2000') { Stop-Larp; $summary.reason = "larp.exe is not at medium integrity ($($summary.integrity))"; Save-Summary; throw $summary.reason }
-}
-
-# The load: wait for the world, pressing -MenuKey once the title takes input.
-$inWorld = $false
-while (((Get-Date) - $t0).TotalSeconds -lt $LoadTimeoutSec) {
-    Start-Sleep 5
-    if ($script:proc.HasExited) { break }
-    $w = Get-Window; if ($w) { [void][LarpMeasure]::SetForegroundWindow($w.MainWindowHandle) }
-    if ((Get-Draws) -ge $SceneDraws) { $inWorld = $true; break }
-    if ($MenuKey -and $w -and (Select-String -Path $log -Pattern 'the title gets its input' -Quiet)) { Send-Tap $MenuKey }
-}
-$summary.load_s = [int]((Get-Date) - $t0).TotalSeconds
-if (-not $inWorld) {
-    $summary.reason = "no world within $LoadTimeoutSec s"
-    if ($script:proc.HasExited) { $summary.reason = "larp.exe exited during the load (code $($script:proc.ExitCode))" }
-    Stop-Larp; Save-Summary; Write-Output "$Tag`: $($summary.reason)"; exit 1
-}
-
-# The scene: steps, the held key, the settle, then the measurement.
-$w = Get-Window; [void][LarpMeasure]::SetForegroundWindow($w.MainWindowHandle)
-if ($Steps) { Invoke-Steps $Steps }
-if ($HoldKey) { [LarpMeasure]::Key((Get-Vk $HoldKey), $false) }
-Start-Sleep $SettleSec
-# A force-killed PresentMon leaves its ETW session running and the next capture gets nothing; stop it first.
-# Needs an elevated shell (PresentMon does too); when there is no such session this does nothing.
-& logman stop PresentMon -ets *> $null
-$pm = Start-Process -FilePath $PresentMon -PassThru -WindowStyle Hidden -ArgumentList @(
-    '--process_id', "$($script:proc.Id)", '--output_file', "`"$csv`"", '--timed', "$MeasureSec", '--terminate_after_timed', '--no_console_stats')
-$nvsmi = Get-Command nvidia-smi -ErrorAction SilentlyContinue
-$samples = @()
-$cpu0 = $script:proc.TotalProcessorTime.TotalSeconds; $c0 = Get-Date
-$end = (Get-Date).AddSeconds($MeasureSec)
-while ((Get-Date) -lt $end -and -not $script:proc.HasExited) {
-    Start-Sleep $SampleSec
-    $w = Get-Window; if (-not $w) { break }
-    [void][LarpMeasure]::SetForegroundWindow($w.MainWindowHandle)
-    $l = [LarpMeasure]::Luma($w.MainWindowHandle)
-    $cpu1 = $w.TotalProcessorTime.TotalSeconds; $c1 = Get-Date
-    $card = if ($nvsmi) { [int](& $nvsmi.Source --query-gpu=memory.used --format=csv,noheader,nounits | Select-Object -First 1) } else { $null }
-    $dedicated = $null
-    try { $dedicated = [int](((Get-Counter "\GPU Process Memory(pid_$($w.Id)_*)\Dedicated Usage" -ErrorAction Stop).CounterSamples | Measure-Object CookedValue -Sum).Sum / 1MB) } catch {}
-    $samples += [pscustomobject]@{
-        t_s = [int]((Get-Date) - ($end.AddSeconds(-$MeasureSec))).TotalSeconds
-        luma_mean = [math]::Round($l[0], 1); luma_sd = [math]::Round($l[1], 1); draws = Get-Draws
-        card_vram_mb = $card; process_vram_mb = $dedicated; working_set_mb = [int]($w.WorkingSet64 / 1MB)
-        busy_threads = [math]::Round(($cpu1 - $cpu0) / ($c1 - $c0).TotalSeconds, 2)
+# From here on the title is running: whatever happens, the finally leaves no title, PresentMon or ETW session
+# behind, and throws if the title does not exit, so Invoke-AB.ps1 never resets the cache under a live process.
+$pm = $null
+try {
+    if ($Restricted) {
+        $summary.integrity = '0x{0:x}' -f [LarpRestricted]::Integrity($script:proc.Handle)
+        if ($summary.integrity -ne '0x2000') { Stop-Larp; $summary.reason = "larp.exe is not at medium integrity ($($summary.integrity))"; Save-Summary; throw $summary.reason }
     }
-    $cpu0 = $cpu1; $c0 = $c1
-    if ($HoldKey -and ($samples.Count % [math]::Max(1, [int](60 / $SampleSec)) -eq 0)) { $vk = Get-Vk $HoldKey; [LarpMeasure]::Key($vk, $true); [LarpMeasure]::Key($vk, $false) }
+
+    # The load: wait for the world, pressing -MenuKey once the title takes input.
+    $inWorld = $false
+    while (((Get-Date) - $t0).TotalSeconds -lt $LoadTimeoutSec) {
+        Start-Sleep 5
+        if ($script:proc.HasExited) { break }
+        $w = Get-Window; if ($w) { [void][LarpMeasure]::SetForegroundWindow($w.MainWindowHandle) }
+        if ((Get-Draws) -ge $SceneDraws) { $inWorld = $true; break }
+        if ($MenuKey -and $w -and (Select-String -Path $log -Pattern 'the title gets its input' -Quiet)) { Send-Tap $MenuKey }
+    }
+    $summary.load_s = [int]((Get-Date) - $t0).TotalSeconds
+    if (-not $inWorld) {
+        $summary.reason = "no world within $LoadTimeoutSec s"
+        if ($script:proc.HasExited) { $summary.reason = "larp.exe exited during the load (code $($script:proc.ExitCode))" }
+        Stop-Larp; Save-Summary; Write-Output "$Tag`: $($summary.reason)"; exit 1
+    }
+
+    # The scene: steps, the held key, the settle, then the measurement.
+    $w = Get-Window; [void][LarpMeasure]::SetForegroundWindow($w.MainWindowHandle)
+    if ($Steps) { Invoke-Steps $Steps }
+    if ($HoldKey) { [LarpMeasure]::Key((Get-Vk $HoldKey), $false) }
+    Start-Sleep $SettleSec
+    # A force-killed PresentMon leaves its ETW session running and the next capture gets nothing; stop it first.
+    # Needs an elevated shell (PresentMon does too); when there is no such session this does nothing.
+    & logman stop PresentMon -ets *> $null
+    $pm = Start-Process -FilePath $PresentMon -PassThru -WindowStyle Hidden -ArgumentList @(
+        '--process_id', "$($script:proc.Id)", '--output_file', "`"$csv`"", '--timed', "$MeasureSec", '--terminate_after_timed', '--no_console_stats')
+    $nvsmi = Get-Command nvidia-smi -ErrorAction SilentlyContinue
+    $samples = @()
+    $cpu0 = $script:proc.TotalProcessorTime.TotalSeconds; $c0 = Get-Date
+    $end = (Get-Date).AddSeconds($MeasureSec)
+    while ((Get-Date) -lt $end -and -not $script:proc.HasExited) {
+        Start-Sleep $SampleSec
+        $w = Get-Window; if (-not $w) { break }
+        [void][LarpMeasure]::SetForegroundWindow($w.MainWindowHandle)
+        $l = [LarpMeasure]::Luma($w.MainWindowHandle)
+        $cpu1 = $w.TotalProcessorTime.TotalSeconds; $c1 = Get-Date
+        $card = if ($nvsmi) { [int](& $nvsmi.Source --query-gpu=memory.used --format=csv,noheader,nounits | Select-Object -First 1) } else { $null }
+        $dedicated = $null
+        try { $dedicated = [int](((Get-Counter "\GPU Process Memory(pid_$($w.Id)_*)\Dedicated Usage" -ErrorAction Stop).CounterSamples | Measure-Object CookedValue -Sum).Sum / 1MB) } catch {}
+        $samples += [pscustomobject]@{
+            t_s = [int]((Get-Date) - ($end.AddSeconds(-$MeasureSec))).TotalSeconds
+            luma_mean = [math]::Round($l[0], 1); luma_sd = [math]::Round($l[1], 1); draws = Get-Draws
+            card_vram_mb = $card; process_vram_mb = $dedicated; working_set_mb = [int]($w.WorkingSet64 / 1MB)
+            busy_threads = [math]::Round(($cpu1 - $cpu0) / ($c1 - $c0).TotalSeconds, 2)
+        }
+        $cpu0 = $cpu1; $c0 = $c1
+        if ($HoldKey -and ($samples.Count % [math]::Max(1, [int](60 / $SampleSec)) -eq 0)) { $vk = Get-Vk $HoldKey; [LarpMeasure]::Key($vk, $true); [LarpMeasure]::Key($vk, $false) }
+    }
+    if ($HoldKey) { [LarpMeasure]::Key((Get-Vk $HoldKey), $true) }
+    $pm | Wait-Process -Timeout 60 -ErrorAction SilentlyContinue
+    $pmExit = if ($pm.HasExited) { $pm.ExitCode } else { $null }
+    $titleExit = if ($script:proc.HasExited) { $script:proc.ExitCode } else { $null }
+    $exitedEarly = $script:proc.HasExited
 }
-if ($HoldKey) { [LarpMeasure]::Key((Get-Vk $HoldKey), $true) }
-$pm | Wait-Process -Timeout 60 -ErrorAction SilentlyContinue
-$pmExit = $null
-if ($pm.HasExited) { $pmExit = $pm.ExitCode } else { try { $pm.Kill() } catch { } }
-$titleExit = if ($script:proc.HasExited) { $script:proc.ExitCode } else { $null }
-$exitedEarly = $script:proc.HasExited
-Stop-Larp
+finally {
+    if ($HoldKey) { try { [LarpMeasure]::Key((Get-Vk $HoldKey), $true) } catch { } }
+    if ($pm -and -not $pm.HasExited) { try { $pm.Kill(); [void]$pm.WaitForExit(10000) } catch { } }
+    & logman stop PresentMon -ets *> $null
+    Stop-Larp
+}
 $samples | Export-Csv $samplesFile -NoTypeInformation
 $summary.presentmon_exit = $pmExit
 $summary.title_exit_code = $titleExit
@@ -261,8 +271,8 @@ foreach ($k in 'card_vram_mb', 'process_vram_mb', 'working_set_mb', 'busy_thread
     $v = @($samples | Where-Object { $null -ne $_.$k } | ForEach-Object { [double]$_.$k } | Sort-Object)
     if ($v.Count) { $summary[$k] = [ordered]@{ min = $v[0]; median = (Get-Percentile $v 50); max = $v[-1] } }
 }
-$summary.reason = Get-RunVerdict -ExitedEarly $exitedEarly -HasCapture (Test-Path $csv) -FrameCount $gaps.Count `
-    -Seconds $seconds -Samples $samples.Count -WithPicture $withPicture
+$summary.reason = Get-RunVerdict -ExitedEarly $exitedEarly -HasCapture (Test-Path $csv) -PresentMonExit $pmExit `
+    -FrameCount $gaps.Count -Seconds $seconds -ExpectedSeconds $MeasureSec -Samples $samples.Count -WithPicture $withPicture
 $summary.valid = $summary.reason -eq ''
 Save-Summary
 Write-Output ("{0}: valid={1} fps={2} median={3} ms p99={4} ms >500ms={5} max={6} ms {7}" -f $Tag, $summary.valid, $summary.fps, $summary.median_ms, $summary.p99_ms, $summary.frames_over_500ms, $summary.max_ms, $summary.reason)

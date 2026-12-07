@@ -9,19 +9,28 @@ $script:CacheLists = 'created-pipelines.bin', 'created-shaders.bin', 'quad-pipel
 <#
 .SYNOPSIS
   Why a run does not count, or '' when it does. The checks run in order and the first that fails is the reason.
+  $PresentMonExit is $null when PresentMon had to be killed. A capture must cover at least 95 % of $ExpectedSeconds,
+  so a PresentMon that stopped early cannot pass a partial capture off as the whole measurement.
 #>
 function Get-RunVerdict {
     param(
         [bool]$ExitedEarly,
         [bool]$HasCapture,
+        [AllowNull()]$PresentMonExit,
         [int]$FrameCount,
         [double]$Seconds,
+        [Parameter(Mandatory)][double]$ExpectedSeconds,
         [int]$Samples,
         [int]$WithPicture
     )
     if ($ExitedEarly) { return 'larp.exe exited during the measurement' }
     if (-not $HasCapture) { return 'no PresentMon capture' }
+    if ($null -eq $PresentMonExit) { return 'PresentMon did not finish and was killed' }
+    if ($PresentMonExit -ne 0) { return "PresentMon exited with code $PresentMonExit" }
     if ($FrameCount -le 0 -or $Seconds -le 0) { return 'no usable frames in the PresentMon capture' }
+    if ($Seconds -lt 0.95 * $ExpectedSeconds) {
+        return [string]::Format([cultureinfo]::InvariantCulture, 'the capture covers {0:0.0} of {1} s', $Seconds, $ExpectedSeconds)
+    }
     if ($Samples -eq 0 -or $WithPicture * 2 -le $Samples) {
         return "a picture in $WithPicture of $Samples samples (black, flat, menu or loading)"
     }

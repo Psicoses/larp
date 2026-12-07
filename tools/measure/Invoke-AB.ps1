@@ -39,8 +39,16 @@ $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 Import-Module (Join-Path $here 'MeasureLib.psm1') -Force
 $cfg = Import-PowerShellDataFile $Config
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
+$last = $null
 $arms = if ($cfg.Order) { @($cfg.Order) } else { @($cfg.Arms.Keys | Sort-Object) }
 $rounds = if ($cfg.Rounds) { [int]$cfg.Rounds } else { 3 }
+
+# A run that failed after its title started could leave it (or PresentMon) running; resetting the cache under it
+# would change what later arms start from, so the batch stops instead.
+function Assert-NothingRunning([string]$After) {
+    $left = @(Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Name -eq 'larp' -or $_.Name -like 'PresentMon*' })
+    if ($left) { throw "stopping the batch: $(($left.Name | Sort-Object -Unique) -join ', ') still running after $After" }
+}
 
 $cache = $cfg.Common.CacheDir
 $snapshot = Join-Path $OutDir 'cache-snapshot'
@@ -52,6 +60,7 @@ if ($cfg.ResetCache) {
 for ($round = 1; $round -le $rounds; $round++) {
     for ($i = 0; $i -lt $arms.Count; $i++) {
         $arm = $arms[($i + $round - 1) % $arms.Count]
+        Assert-NothingRunning $(if ($last) { $last } else { 'the start' })
         if ($cfg.ResetCache) { Reset-LarpCache -CacheDir $cache -Snapshot $snapshot -Baseline $baseline }
         $run = @{} + $cfg.Common
         foreach ($k in $cfg.Arms[$arm].Keys) { if ($k -ne 'Env') { $run[$k] = $cfg.Arms[$arm][$k] } }
@@ -60,8 +69,10 @@ for ($round = 1; $round -le $rounds; $round++) {
         $run.Tag = "$arm-$round"
         $run.OutDir = $OutDir
         if ($Restricted) { $run.Restricted = $true }
+        $last = $run.Tag
         try { & (Join-Path $here 'Measure-Scene.ps1') @run } catch { Write-Output "$arm-$round`: $_" }
     }
 }
+Assert-NothingRunning $last
 if ($cfg.ResetCache) { Reset-LarpCache -CacheDir $cache -Snapshot $snapshot -Baseline $baseline }
 & (Join-Path $here 'Compare-Runs.ps1') -OutDir $OutDir -Arms $arms

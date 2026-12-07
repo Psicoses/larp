@@ -20,7 +20,8 @@ function Expect($Actual, $Wanted) {
 }
 
 # Which runs count.
-$good = @{ ExitedEarly = $false; HasCapture = $true; FrameCount = 1800; Seconds = 60; Samples = 4; WithPicture = 4 }
+$good = @{ ExitedEarly = $false; HasCapture = $true; PresentMonExit = 0; FrameCount = 1800; Seconds = 59.9; ExpectedSeconds = 60
+           Samples = 4; WithPicture = 4 }
 function Verdict([hashtable]$Change = @{}) {
     $run = @{} + $good
     foreach ($k in $Change.Keys) { $run[$k] = $Change[$k] }
@@ -42,6 +43,16 @@ Check 'the title exiting during the measurement wins over everything' {
     Expect (Verdict @{ ExitedEarly = $true; HasCapture = $false; WithPicture = 0 }) 'larp.exe exited during the measurement'
 }
 Check 'no PresentMon capture does not count' { Expect (Verdict @{ HasCapture = $false }) 'no PresentMon capture' }
+Check 'a PresentMon that exited with an error does not count' {
+    Expect (Verdict @{ PresentMonExit = 1 }) 'PresentMon exited with code 1'
+}
+Check 'a PresentMon that had to be killed does not count' {
+    Expect (Verdict @{ PresentMonExit = $null }) 'PresentMon did not finish and was killed'
+}
+Check 'a truncated capture does not count' {
+    Expect (Verdict @{ Seconds = 41.3 }) 'the capture covers 41.3 of 60 s'
+}
+Check 'a capture just short of the full time counts' { Expect (Verdict @{ Seconds = 57.5 }) '' }
 Check 'a capture without frames does not count' {
     Expect (Verdict @{ FrameCount = 0; Seconds = 0 }) 'no usable frames in the PresentMon capture'
 }
