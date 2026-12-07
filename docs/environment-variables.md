@@ -4,12 +4,20 @@
 
 ## 1. CLI Subcommands (`larp.exe`)
 
+`larp.exe --help` lists the subcommands, `larp.exe <command> --help` the options of one. Every subcommand takes the global `--lang <TAG>` option (`en`, `de`, `fr`, `es`, `pl`, `pt-BR`, `ru`, `tr`, `zh-CN`, `zh-TW`, `auto`).
+
 | Command | Description |
 |---|---|
-| `larp.exe run "<game_exe>" --execute [--console series-x\|series-s] [--stream-budget <MB>]` | Runs the title (normally invoked via `series-s.cmd` / `series-x.cmd`). |
+| `larp.exe run "<game_exe>" --execute [--console series-x\|series-s] [--stream-budget <MB>] [--card-budget <MB>] [--unimplemented trap\|zero] [--strict] [-- <title args>]` | Runs the title (normally invoked via `series-s.cmd` / `series-x.cmd`). Without `--execute` it stops after binding. `--unimplemented` says what an unimplemented import does when called (`trap`, the default, or `zero`); `--strict` disables host pass-through; `--card-budget <MB>` sets the budget of the card's memory the layer goes by. |
+| `larp.exe inspect "<file.exe>" [--imports] [--exports]` | Summarises one PE image: headers, sections, imports, TLS, build id. |
+| `larp.exe census [<paths>...] [--strict] [--missing]` | Aggregates the imports of every PE image under the given paths and shows which ones the runtime covers. With no path, the game directory (`LARP_GAME_DIR`); without that, the command fails. `--strict` does not count host pass-through as covered; `--missing` lists every missing `dll!function`, most used first. |
+| `larp.exe lib-exports "<lib.lib>" [--list]` | Lists the `dll!export` pairs an import library describes. |
+| `larp.exe shader-info [<paths>...] [--verbose] [--disasm]` | Finds shader containers in files or directories (also inside engine archives, if uncompressed) and reports their layout. With no path, the game directory (`LARP_GAME_DIR`). `--disasm` also lists the decoded native instructions. |
+| `larp.exe translate [<paths>...] [--validate] [--pipelines] [--list] [--jobs <n>]` | Runs every shader found (containers, SGD5 files) through the translator and reports what it cannot handle yet. With no path, the game directory (`LARP_GAME_DIR`). `--validate` checks the emitted DXIL with `dxil.dll`'s validator; `--pipelines` also creates a host D3D12 pipeline for each emitted shader; `--jobs <n>` sets the worker threads (default: every logical core). |
 | `larp.exe nv-profile` | Shows the current NVIDIA driver shader heap (`0x001ABC0F`) setting for `larp.exe` (no Admin needed). |
 | `larp.exe nv-profile --mb 2048` *(or `1024`)* | Creates/updates the `"Larp (shader heap)"` NVIDIA driver profile (run from **Administrator** PowerShell/CMD). |
 | `larp.exe nv-profile --remove` | Removes the `"Larp (shader heap)"` NVIDIA profile (requires Administrator). |
+| `larp.exe nv-profile --exe <name>` | Adds another executable name to the `"Larp (shader heap)"` profile, beside `larp.exe`. |
 | `larp.exe zip-logs` | Bundles `logs/*.log`, `options.ini`, `controls.ini`, `crashes.log`, and `settings.ini` into `Larp\logs\larp-logs-<timestamp>.zip` with your Windows username stripped out. |
 | `larp.exe config` | Displays active `LARP_GAME_DIR`, `LARP_CACHE_DIR`, and `LARP_DATA_DIR` paths. |
 
