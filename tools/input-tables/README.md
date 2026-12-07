@@ -116,7 +116,7 @@ reads anything:
 - **Any other executable** is refused, unless you give that build's addresses:
 
       python tools/input-tables/action_names_check.py --exe <executable> --source crates/larp-hle/src/actionnames.rs \
-          --build-rvas 0x618E9F0,0x6191240,858
+          --build-rvas <ENUM_RVA>,<LOWER_RVA>,<COUNT>
 
 - **`--expect-sha256 <hex>`** also refuses an executable whose SHA-256 differs. Use it to pin a
   build in a script.
@@ -134,5 +134,6 @@ reads anything:
 1. Extract the two entries as in step 1.
 2. Run `context_tables.py ... --check`. Identical means the tables still hold for that build. A
    difference is a new table and a new pull request, with the same tests.
-3. Run `action_names_check.py`. On a new build it refuses until you give that build's table addresses with `--build-rvas`; add the build's SHA-256 to `KNOWN_BUILDS` once they are confirmed.
+3. Run `action_names_check.py`. On a new build it refuses until you give that build's table
+   addresses with `--build-rvas`; add the build's SHA-256 to `KNOWN_BUILDS` once they are confirmed.
 4. Run `cargo test -p larp-hle`.
