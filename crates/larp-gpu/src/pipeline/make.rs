@@ -1413,9 +1413,11 @@ static HOLD_ENDED_MS: AtomicU64 = AtomicU64::new(0);
 /// render phases are never built (a title left at its menu).
 const WORLD_LOAD_WINDOW_MS: u64 = 600_000;
 
-/// The menu's hold ended: opens the world-load window ([`in_world_load`]).
-/// The clock is read only with `LARP_KEEP_WORLD_LOAD=1`.
+/// The menu's hold ended: notes when the title got its input
+/// ([`input_given_at`]) and opens the world-load window ([`in_world_load`]).
+/// The world-load clock is read only with `LARP_KEEP_WORLD_LOAD=1`.
 fn note_hold_ended() {
+    let _ = INPUT_GIVEN.set(Instant::now());
     if keep_world_load() {
         HOLD_ENDED_MS.store(crate::host::now_ms().max(1), Ordering::Relaxed);
     }
@@ -1561,6 +1563,16 @@ pub fn holding_input() -> bool {
 }
 
 const HOLD_EMPTY: Duration = Duration::from_secs(3);
+
+/// When the menu's hold ended ([`holding_input`]); unset until then.
+static INPUT_GIVEN: OnceLock<Instant> = OnceLock::new();
+
+/// When the title got its input: the end of the menu's hold
+/// ([`holding_input`]), however long the pipelines took. `None` while the
+/// hold has not ended, or not begun.
+pub fn input_given_at() -> Option<Instant> {
+    INPUT_GIVEN.get().copied()
+}
 
 /// The title's render phases are built ([`wait_until_all_made`] returned):
 /// its creations from then are in play.
