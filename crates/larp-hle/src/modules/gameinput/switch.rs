@@ -21,8 +21,13 @@
 //! Home, Capture and the SL/SR rail buttons have no console equivalent.
 //! The ZL/ZR triggers are digital on these pads and read as 0 or 1.
 //!
-//! Not done: motion, HD rumble and the factory stick calibration (the
-//! sticks use the usual 12-bit centre and span, [`CENTRE`] and [`SPAN`]).
+//! Sticks: once standard reports flow, the reader asks the pad for its stored
+//! stick calibration (SPI flash: the user's at `0x8010`/`0x801B`, else the
+//! factory's at `0x603D`) and scales each axis with its own centre and
+//! travel on either side of it. A pad that does not answer, or whose flash is
+//! blank, keeps the usual 12-bit centre and span, [`CENTRE`] and [`SPAN`].
+//! `LARP_SWITCH_CALIBRATION=0` skips the request. `LARP_SWITCH_DEADZONE=<0..0.5>`
+//! adds a radial dead zone (default 0, none). Not done: motion and HD rumble.
 //!
 //! `LARP_SWITCH=0` reads no such pad. `LARP_SWITCH_IDS=vid:pid[,vid:pid]`
 //! (hex) adds pads that speak this protocol under other ids.
@@ -129,26 +134,192 @@ const BUTTONS: [(usize, u8, u32); 14] = [
     (2, 0x40, LEFT_SHOULDER),
 ];
 
-/// A 12-bit stick pair at `bytes[..3]`: x then y, packed in three bytes.
-fn stick(bytes: &[u8]) -> (f32, f32) {
+/// The 12-bit x and y packed in three bytes.
+fn unpack(bytes: &[u8]) -> (u16, u16) {
     let x = u16::from(bytes[0]) | (u16::from(bytes[1]) & 0x0F) << 8;
     let y = u16::from(bytes[1]) >> 4 | u16::from(bytes[2]) << 4;
-    let axis = |v: u16| ((f32::from(v) - CENTRE) / SPAN).clamp(-1.0, 1.0);
-    // Up is the larger value on the pad, and positive here.
-    (axis(x), axis(y))
+    (x, y)
+}
+
+/// One stick axis: its rest value and how far it travels each side of it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Axis {
+    centre: f32,
+    above: f32,
+    below: f32,
+}
+
+impl Axis {
+    const USUAL: Axis = Axis {
+        centre: CENTRE,
+        above: SPAN,
+        below: SPAN,
+    };
+
+    /// The raw 12-bit value as -1 to 1, up (the larger value) positive.
+    fn scale(self, raw: u16) -> f32 {
+        let d = f32::from(raw) - self.centre;
+        (d / if d >= 0.0 { self.above } else { self.below }).clamp(-1.0, 1.0)
+    }
+}
+
+/// Both sticks' calibration, x then y of each.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Calibration {
+    left: [Axis; 2],
+    right: [Axis; 2],
+}
+
+impl Default for Calibration {
+    fn default() -> Self {
+        Calibration {
+            left: [Axis::USUAL; 2],
+            right: [Axis::USUAL; 2],
+        }
+    }
+}
+
+/// Where the pad keeps its stick calibration (SPI flash). The user's, a
+/// 2-byte magic then 9 bytes, wins over the factory's, 9 bytes per stick,
+/// the left one first.
+const USER_LEFT: u32 = 0x8010;
+const USER_RIGHT: u32 = 0x801B;
+const FACTORY: u32 = 0x603D;
+const USER_MAGIC: [u8; 2] = [0xB2, 0xA1];
+
+/// The reads that fetch all of it: `(address, length)`.
+pub(super) const CALIBRATION_READS: [(u32, u8); 3] =
+    [(USER_LEFT, 11), (USER_RIGHT, 11), (FACTORY, 18)];
+
+/// One stick's 9 calibration bytes: three x/y pairs. The left stick stores
+/// travel above the centre, the centre, travel below; the right one the
+/// centre, travel below, travel above. `None` for blank flash (all 0xFF) or
+/// values that make no sense (no travel, a centre far from the middle).
+fn parse_stick_calibration(data: &[u8], right: bool) -> Option<[Axis; 2]> {
+    let data = data.get(..9)?;
+    let pair = |i: usize| unpack(&data[i * 3..i * 3 + 3]);
+    let (first, second, third) = (pair(0), pair(1), pair(2));
+    let (centre, above, below) = if right {
+        (first, third, second)
+    } else {
+        (second, first, third)
+    };
+    let axis = |centre: u16, above: u16, below: u16| {
+        let ok = above > 0 && below > 0 && (1024..=3072).contains(&centre);
+        ok.then_some(Axis {
+            centre: f32::from(centre),
+            above: f32::from(above),
+            below: f32::from(below),
+        })
+    };
+    Some([
+        axis(centre.0, above.0, below.0)?,
+        axis(centre.1, above.1, below.1)?,
+    ])
+}
+
+/// What the pad has said about its sticks so far.
+#[derive(Default)]
+pub(super) struct Stored {
+    user: [Option<[Axis; 2]>; 2],
+    factory: [Option<[Axis; 2]>; 2],
+}
+
+impl Stored {
+    /// Takes one SPI read's reply. True when it changed what is known.
+    pub(super) fn apply(&mut self, address: u32, data: &[u8]) -> bool {
+        let before = (self.user, self.factory);
+        match address {
+            USER_LEFT | USER_RIGHT if data.starts_with(&USER_MAGIC) => {
+                let right = address == USER_RIGHT;
+                self.user[usize::from(right)] = parse_stick_calibration(&data[2..], right);
+            }
+            FACTORY => {
+                self.factory[0] = parse_stick_calibration(data, false);
+                self.factory[1] = data.get(9..).and_then(|d| parse_stick_calibration(d, true));
+            }
+            _ => {}
+        }
+        (self.user, self.factory) != before
+    }
+
+    /// The calibration to use: each stick's own (user, else factory, else usual).
+    pub(super) fn calibration(&self) -> Calibration {
+        let pick = |i: usize| self.user[i].or(self.factory[i]).unwrap_or([Axis::USUAL; 2]);
+        Calibration {
+            left: pick(0),
+            right: pick(1),
+        }
+    }
+
+    /// Where each stick's calibration came from, for the log.
+    pub(super) fn sources(&self) -> [&'static str; 2] {
+        let name = |i: usize| match (self.user[i], self.factory[i]) {
+            (Some(_), _) => "user",
+            (None, Some(_)) => "factory",
+            _ => "default",
+        };
+        [name(0), name(1)]
+    }
+}
+
+/// `LARP_SWITCH_DEADZONE`: the radius, 0 to 0.5, of the dead zone of each
+/// stick (0, none, when unset or not a number).
+fn deadzone() -> f32 {
+    static DEADZONE: std::sync::LazyLock<f32> = std::sync::LazyLock::new(|| {
+        std::env::var("LARP_SWITCH_DEADZONE")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite())
+            .map_or(0.0, |v| v.clamp(0.0, 0.5))
+    });
+    *DEADZONE
+}
+
+/// `LARP_SWITCH_CALIBRATION`: 0 does not ask the pad for its calibration.
+#[cfg(windows)]
+fn read_calibration() -> bool {
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var("LARP_SWITCH_CALIBRATION").as_deref() != Ok("0"));
+    *ON
+}
+
+/// A stick with a radial dead zone of radius `zone`: nothing inside it,
+/// then a ramp from 0 at its edge to 1 at full travel.
+fn radial_deadzone((x, y): (f32, f32), zone: f32) -> (f32, f32) {
+    let magnitude = x.hypot(y);
+    if zone <= 0.0 {
+        return (x, y);
+    }
+    if magnitude <= zone {
+        return (0.0, 0.0);
+    }
+    let scaled = ((magnitude - zone) / (1.0 - zone)).min(1.0);
+    (x / magnitude * scaled, y / magnitude * scaled)
+}
+
+/// The pad in one input report with the usual calibration and no dead
+/// zone, `None` for a report of another kind or a short one.
+#[cfg(test)]
+pub(super) fn parse(report: &[u8]) -> Option<PadState> {
+    parse_with(report, &Calibration::default(), 0.0)
 }
 
 /// The pad in one input report, `None` for a report of another kind or a
 /// short one. Report layout (id first): `[0]` 0x30, `[1]` timer, `[2]`
 /// battery and connection, `[3..6]` buttons, `[6..9]` left stick,
 /// `[9..12]` right stick.
-pub(super) fn parse(report: &[u8]) -> Option<PadState> {
+pub(super) fn parse_with(report: &[u8], calibration: &Calibration, zone: f32) -> Option<PadState> {
     if report.len() < 12 || report[0] != STANDARD {
         return None;
     }
     let bytes = &report[3..6];
-    let (left_x, left_y) = stick(&report[6..9]);
-    let (right_x, right_y) = stick(&report[9..12]);
+    let stick = |bytes: &[u8], axes: &[Axis; 2]| {
+        let (x, y) = unpack(bytes);
+        radial_deadzone((axes[0].scale(x), axes[1].scale(y)), zone)
+    };
+    let (left_x, left_y) = stick(&report[6..9], &calibration.left);
+    let (right_x, right_y) = stick(&report[9..12], &calibration.right);
     let trigger = |byte: usize| if bytes[byte] & 0x80 != 0 { 1.0 } else { 0.0 };
     Some(PadState {
         buttons: BUTTONS
@@ -162,6 +333,27 @@ pub(super) fn parse(report: &[u8]) -> Option<PadState> {
         right_x,
         right_y,
     })
+}
+
+/// Output report 0x01, sub-command 0x10: read `length` bytes of the pad's
+/// SPI flash at `address`.
+pub(super) fn spi_read(counter: u8, address: u32, length: u8, output: usize) -> Vec<u8> {
+    let mut report = subcommand(counter, 0x10, 0, output.max(16));
+    report[11..15].copy_from_slice(&address.to_le_bytes());
+    report[15] = length;
+    report
+}
+
+/// An SPI read's answer in an input report 0x21: `(address, data)`. The
+/// ack byte `[13]` is 0x90 for a read, `[14]` echoes the sub-command,
+/// `[15..19]` the address, `[19]` the length, `[20..]` the data.
+pub(super) fn parse_spi_reply(report: &[u8]) -> Option<(u32, &[u8])> {
+    if report.len() < 20 || report[0] != 0x21 || report[13] != 0x90 || report[14] != 0x10 {
+        return None;
+    }
+    let address = u32::from_le_bytes(report[15..19].try_into().ok()?);
+    let length = usize::from(report[19]);
+    Some((address, report.get(20..20 + length)?))
 }
 
 /// Output report 0x01: a neutral rumble frame, then one sub-command.
@@ -217,7 +409,10 @@ mod host {
     };
     use windows_sys::Win32::System::Threading::CreateEventW;
 
-    use super::{ID_BASE, PadState, enabled, in_path, known, parse, subcommand, usb_command};
+    use super::{
+        CALIBRATION_READS, Calibration, ID_BASE, PadState, Stored, deadzone, enabled, in_path,
+        known, parse_spi_reply, parse_with, read_calibration, spi_read, subcommand, usb_command,
+    };
     use crate::modules::gameinput::playstation::hid_paths;
 
     /// How often to look for newly connected pads.
@@ -408,6 +603,9 @@ mod host {
         let began = Instant::now();
         let mut standard = false;
         let mut asked: Option<Instant> = None;
+        let mut stored = Stored::default();
+        let mut calibration = Calibration::default();
+        let zone = deadzone();
         let why = 'pad: loop {
             if event.is_null() || wrote.is_null() {
                 break 'pad "no event";
@@ -459,7 +657,31 @@ mod host {
             if got == 0 {
                 break 'pad "read nothing";
             }
-            if let Some(state) = parse(&buffer[..got as usize]) {
+            let report = &buffer[..got as usize];
+            if let Some((address, data)) = parse_spi_reply(report)
+                && stored.apply(address, data)
+            {
+                calibration = stored.calibration();
+                let [left, right] = stored.sources();
+                tracing::info!(
+                    id,
+                    left,
+                    right,
+                    ?calibration,
+                    "Switch pad stick calibration"
+                );
+            }
+            if let Some(state) = parse_with(report, &calibration, zone) {
+                if !standard && read_calibration() {
+                    // Standard reports flow: ask for the stored calibration once.
+                    for (i, &(address, length)) in CALIBRATION_READS.iter().enumerate() {
+                        write(
+                            handle,
+                            wrote,
+                            &spi_read(2 + i as u8, address, length, output),
+                        );
+                    }
+                }
                 standard = true;
                 set(Some(state));
             }
@@ -610,5 +832,173 @@ mod tests {
         assert_eq!(&r[10..12], [0x03, 0x30]);
         let r = usb_command(0x02, 64);
         assert_eq!((r.len(), r[0], r[1]), (64, 0x80, 0x02));
+    }
+
+    /// Three 12-bit x/y pairs as the pad stores them: 9 bytes.
+    fn pairs(p: [(u16, u16); 3]) -> Vec<u8> {
+        p.iter()
+            .flat_map(|&(x, y)| {
+                [
+                    x as u8,
+                    (x >> 8) as u8 & 0x0F | (y as u8 & 0x0F) << 4,
+                    (y >> 4) as u8,
+                ]
+            })
+            .collect()
+    }
+
+    #[test]
+    fn spi_read_requests_carry_address_and_length() {
+        let r = spi_read(5, 0x603D, 18, 49);
+        assert_eq!((r[0], r[1], r[10]), (0x01, 5, 0x10));
+        assert_eq!(&r[11..15], &[0x3D, 0x60, 0x00, 0x00]);
+        assert_eq!((r[15], r.len()), (18, 49));
+        assert_eq!(
+            spi_read(0, 0x8010, 11, 0).len(),
+            16,
+            "short output lengths are padded"
+        );
+    }
+
+    #[test]
+    fn spi_replies_give_address_and_data() {
+        let mut r = vec![0u8; 49];
+        r[0] = 0x21;
+        r[13] = 0x90;
+        r[14] = 0x10;
+        r[15..19].copy_from_slice(&0x8010u32.to_le_bytes());
+        r[19] = 3;
+        r[20..23].copy_from_slice(&[1, 2, 3]);
+        assert_eq!(parse_spi_reply(&r), Some((0x8010, &[1u8, 2, 3][..])));
+        r[13] = 0x80; // not a read ack
+        assert_eq!(parse_spi_reply(&r), None);
+        assert_eq!(parse_spi_reply(&r[..10]), None);
+        let mut cut = vec![0u8; 21];
+        cut[0] = 0x21;
+        cut[13] = 0x90;
+        cut[14] = 0x10;
+        cut[19] = 9; // says 9 bytes, has 1
+        assert_eq!(parse_spi_reply(&cut), None);
+    }
+
+    #[test]
+    fn left_and_right_calibration_have_their_own_byte_order() {
+        // above 1400/1300, centre 2000/2100, below 1500/1600
+        let left = pairs([(1400, 1300), (2000, 2100), (1500, 1600)]);
+        let [x, y] = parse_stick_calibration(&left, false).unwrap();
+        assert_eq!(
+            x,
+            Axis {
+                centre: 2000.0,
+                above: 1400.0,
+                below: 1500.0
+            }
+        );
+        assert_eq!(
+            y,
+            Axis {
+                centre: 2100.0,
+                above: 1300.0,
+                below: 1600.0
+            }
+        );
+        // the right one: centre, below, above
+        let right = pairs([(2000, 2100), (1500, 1600), (1400, 1300)]);
+        assert_eq!(parse_stick_calibration(&right, true), Some([x, y]));
+    }
+
+    #[test]
+    fn blank_or_nonsense_calibration_is_refused() {
+        assert_eq!(
+            parse_stick_calibration(&[0xFF; 9], false),
+            None,
+            "blank flash"
+        );
+        assert_eq!(parse_stick_calibration(&[0x00; 9], true), None, "no travel");
+        assert_eq!(parse_stick_calibration(&[1; 8], false), None, "short");
+        let far = pairs([(1400, 1300), (200, 2100), (1500, 1600)]);
+        assert_eq!(
+            parse_stick_calibration(&far, false),
+            None,
+            "centre near the edge"
+        );
+    }
+
+    #[test]
+    fn stored_calibration_prefers_user_then_factory_then_usual() {
+        let factory = pairs([(1400, 1400), (2000, 2000), (1500, 1500)]);
+        let user = pairs([(1000, 1000), (2100, 2100), (1100, 1100)]);
+        let mut s = Stored::default();
+        assert_eq!(s.calibration(), Calibration::default());
+        assert_eq!(s.sources(), ["default", "default"]);
+        // Factory for both sticks in one 18-byte read (right stick = bytes 9..).
+        let mut both = factory.clone();
+        both.extend(pairs([(2000, 2000), (1500, 1500), (1400, 1400)]));
+        assert!(s.apply(FACTORY, &both));
+        assert_eq!(s.sources(), ["factory", "factory"]);
+        assert!(!s.apply(FACTORY, &both), "the same reply changes nothing");
+        // A user calibration for the left stick wins there only.
+        let mut left = USER_MAGIC.to_vec();
+        left.extend(&user);
+        assert!(s.apply(USER_LEFT, &left));
+        assert_eq!(s.sources(), ["user", "factory"]);
+        assert_eq!(s.calibration().left[0].centre, 2100.0);
+        assert_eq!(s.calibration().right[0].centre, 2000.0);
+        // Unset user flash (no magic) is ignored.
+        assert!(!s.apply(USER_RIGHT, &[0xFF; 11]));
+        assert_eq!(s.sources(), ["user", "factory"]);
+    }
+
+    #[test]
+    fn calibration_scales_each_side_of_the_centre_on_its_own() {
+        let axis = Axis {
+            centre: 2000.0,
+            above: 1000.0,
+            below: 500.0,
+        };
+        assert_eq!(axis.scale(2000), 0.0);
+        assert_eq!(axis.scale(2500), 0.5);
+        assert_eq!(axis.scale(1750), -0.5);
+        assert_eq!(axis.scale(4000), 1.0, "clamped");
+        assert_eq!(axis.scale(0), -1.0, "clamped");
+        // Through a report: a centre of 2100 reads as rest, not as drift.
+        let cal = Calibration {
+            left: [Axis {
+                centre: 2100.0,
+                above: 1400.0,
+                below: 1500.0,
+            }; 2],
+            ..Calibration::default()
+        };
+        let r = report([0; 3], [2100, 2100, 2048, 2048]);
+        let rest = parse_with(&r, &cal, 0.0).unwrap();
+        assert_eq!(
+            (rest.left_x, rest.left_y, rest.right_x, rest.right_y),
+            (0.0, 0.0, 0.0, 0.0)
+        );
+        assert_ne!(
+            parse(&r).unwrap().left_x,
+            0.0,
+            "the usual centre would read it as drift"
+        );
+    }
+
+    #[test]
+    fn radial_deadzone_zeroes_the_centre_and_keeps_the_edge() {
+        assert_eq!(
+            radial_deadzone((0.3, 0.4), 0.0),
+            (0.3, 0.4),
+            "no zone, no change"
+        );
+        assert_eq!(radial_deadzone((0.05, -0.05), 0.2), (0.0, 0.0));
+        let (x, y) = radial_deadzone((1.0, 0.0), 0.2);
+        assert!((x - 1.0).abs() < 1e-6 && y == 0.0, "full travel stays full");
+        let (x, _) = radial_deadzone((0.6, 0.0), 0.2);
+        assert!((x - 0.5).abs() < 1e-6, "a ramp from the edge of the zone");
+        let (x, y) = radial_deadzone((0.0, -0.6), 0.2);
+        assert!(
+            x == 0.0 && (y + 0.5).abs() < 1e-6,
+            "sign and direction kept"
+        );
     }
 }

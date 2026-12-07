@@ -145,7 +145,9 @@ This reader is the alternative to section 3: it needs no `SDL3.dll`. When `SDL3.
 
 Buttons are mapped **by position**, as on the console pad: the Switch `B` (bottom) is the console `A`, `A` (right) is `B`, `Y` (left) is `X`, `X` (top) is `Y`. `-` is View and `+` is Menu. `ZL` / `ZR` are digital on these pads and act as full triggers. Home, Capture and the SL/SR rail buttons are not mapped. Prompts stay the stock Xbox ones (the title has no Nintendo glyphs).
 
-Not supported yet: rumble, motion, and the pad's stored stick calibration (a usual centre and range are assumed). Pads that speak the same protocol under other ids can be added with `LARP_SWITCH_IDS=vid:pid[,vid:pid]` (hex); `LARP_SWITCH=0` turns this reader off. With `SDL3.dll` beside `larp.exe`, SDL reads these pads itself instead.
+**Stick calibration.** Once the pad sends standard reports, `larp.exe` reads its stored stick calibration from the pad (the user calibration if the pad has one, else the factory one) and scales each axis from its own centre and travel, so a pad whose rest position is not exactly 2048 does not drift. A pad that does not answer, or has blank calibration, keeps a usual centre and range, and the log says which was used: `Switch pad stick calibration ... left="user" right="factory"` (or `"default"`). `LARP_SWITCH_CALIBRATION=0` skips the request. For a pad that still drifts, `LARP_SWITCH_DEADZONE=0.1` (0 to 0.5) adds a radial dead zone. Which pads and connections have been checked on real hardware is in [switch-pad-validation.md](switch-pad-validation.md).
+
+Not supported yet: rumble and motion. Pads that speak the same protocol under other ids can be added with `LARP_SWITCH_IDS=vid:pid[,vid:pid]` (hex); `LARP_SWITCH=0` turns this reader off. With `SDL3.dll` beside `larp.exe`, SDL reads these pads itself instead.
 
 ---
 
