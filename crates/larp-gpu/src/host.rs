@@ -12373,7 +12373,7 @@ impl HostList {
     pub(crate) fn pix_end_event(&self) {
         if self
             .pix_depth
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |d| d.checked_sub(1))
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |d| d.checked_sub(1))
             .is_ok()
         {
             // SAFETY: an open host list with a matching open BeginEvent on this list.
