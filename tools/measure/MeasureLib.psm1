@@ -30,18 +30,23 @@ function Get-RunVerdict {
 
 <#
 .SYNOPSIS
-  Copies the pipeline lists to $Snapshot and records every cache file that exists now, for Reset-LarpCache.
+  Copies the pipeline lists to $Snapshot and records which lists it copied and every cache file that exists now,
+  for Reset-LarpCache. A list left in $Snapshot by an earlier batch is not part of this baseline.
 #>
 function Save-CacheBaseline {
     param([Parameter(Mandatory)][string]$CacheDir, [Parameter(Mandatory)][string]$Snapshot)
     New-Item -ItemType Directory -Force -Path $Snapshot | Out-Null
+    $lists = @{}
     foreach ($f in $script:CacheLists) {
         $p = Join-Path $CacheDir "pipelines\$f"
-        if (Test-Path -LiteralPath $p) { Copy-Item -LiteralPath $p $Snapshot -Force }
+        if (Test-Path -LiteralPath $p) {
+            Copy-Item -LiteralPath $p $Snapshot -Force -ErrorAction Stop
+            $lists[$f] = $true
+        }
     }
     $files = @{}
     foreach ($item in @(Get-CacheFiles $CacheDir)) { $files[$item.FullName] = $true }
-    [pscustomobject]@{ Files = $files; Since = Get-Date }
+    [pscustomobject]@{ Lists = $lists; Files = $files; Since = Get-Date }
 }
 
 <#
@@ -61,7 +66,7 @@ function Reset-LarpCache {
         foreach ($f in $script:CacheLists) {
             $saved = Join-Path $Snapshot $f
             $cur = Join-Path $CacheDir "pipelines\$f"
-            if (Test-Path -LiteralPath $saved) { Copy-Item -LiteralPath $saved $cur -Force -ErrorAction Stop }
+            if ($Baseline.Lists.ContainsKey($f)) { Copy-Item -LiteralPath $saved $cur -Force -ErrorAction Stop }
             elseif (Test-Path -LiteralPath $cur) { Remove-Item -LiteralPath $cur -Force -ErrorAction Stop }
         }
         $all = @(Get-CacheFiles $CacheDir | Where-Object { $script:CacheLists -notcontains $_.Name })

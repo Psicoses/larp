@@ -101,6 +101,19 @@ Check 'a reset works on an empty cache folder' {
     finally { Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue }
 }
 
+Check 'a list left in a reused snapshot folder by an earlier batch is not restored' {
+    $t = New-Cache
+    try {
+        Save-CacheBaseline -CacheDir $t.Cache -Snapshot $t.Snapshot | Out-Null
+        Remove-Item -LiteralPath (Join-Path $t.Cache 'pipelines\created-pipelines.bin')
+        $base = Save-CacheBaseline -CacheDir $t.Cache -Snapshot $t.Snapshot
+        Set-Content (Join-Path $t.Cache 'pipelines\created-pipelines.bin') 'made by a run'
+        Reset-LarpCache -CacheDir $t.Cache -Snapshot $t.Snapshot -Baseline $base | Out-Null
+        Expect (Test-Path (Join-Path $t.Cache 'pipelines\created-pipelines.bin')) $false
+    }
+    finally { Remove-Item -LiteralPath $t.Root -Recurse -Force -ErrorAction SilentlyContinue }
+}
+
 Check 'a reset that cannot remove a new file fails instead of starting the next run' {
     $t = New-Cache
     $lock = $null
