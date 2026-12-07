@@ -15,9 +15,9 @@ Do not promote the reader to a release as supported for a pad that has no valida
 
 ## Results so far
 
-**Pad reporting as "Pro Controller" (`057e:2009`), Bluetooth, Windows 11, 2026-12-07.** Whether it is
-Nintendo's controller or a third-party pad in Switch mode is not confirmed, so it does not fill a
-row above yet. Read with the `live_switch_pad` test:
+**Third-party pad in Switch mode, reporting as "Pro Controller" (`057e:2009`), Bluetooth,
+Windows 11, 2026-12-07.** It is not Nintendo's controller, so it does not fill a Pro Controller row;
+its make and model are not recorded. Read with the `live_switch_pad` test:
 
 - Connected and sent standard reports.
 - Answered the calibration read: both sticks `factory` (centre 2048, travel 1792 each side on every
