@@ -27,6 +27,20 @@ For `agility`, copy `D3D12Core.dll` into `D3D12\` next to the exe and make sure
 `D3D12SDKVersion` in the source holds the value `probe.exe ver` prints. A mismatch comes back as
 `0x887e0003` (`DXGI_ERROR_SDK_COMPONENT_MISSING`) from `D3D12CreateDevice`.
 
+## Which adapter it reports
+
+It makes the same choice `create_host_device()` makes: `IDXGIFactory6::EnumAdapterByGpuPreference(
+..., DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE)`, software adapters skipped, first candidate that
+creates a device with enhanced barriers, falling back to adapter 0 if no candidate passes. On a
+hybrid machine adapter 0 is often the iGPU, so this matters: reporting the iGPU's capabilities
+while the title runs on the dGPU would point triage at the wrong device. The `selection` line says
+which path was taken and `adapter_luid` identifies the adapter, so a report can be compared with
+the `host device: selected high-performance adapter` line in `play.log`.
+
+D3D12 is loaded with `LoadLibraryW` and `GetProcAddress` rather than linked: a static import loads
+`d3d12.dll` during process start-up, before `main()` can set `D3D12SDKVersion`, which silently turns
+the `system` mode into the Agility one.
+
 ## Reading it
 
 The keys map to the order `host.rs` checks them:
@@ -42,7 +56,8 @@ The keys map to the order `host.rs` checks them:
 | `DepthBoundsTestSupported`, `RelaxedFormatCastingSupported` | behaviour only | `host.rs:7648`, `7618` |
 
 `(query failed)` on `EnhancedBarriersSupported` means the runtime is older than the struct, not
-that the adapter lacks it — the inbox runtime on Windows 10 does this.
+that the adapter lacks it — the inbox runtime on Windows 10 does this, and it is also why the
+inbox run falls back to `selection = default adapter 0`.
 
 ## What it printed on an "unsupported" card
 
