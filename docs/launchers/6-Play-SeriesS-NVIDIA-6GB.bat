@@ -10,7 +10,12 @@ if not exist "%LARP_ROOT%\game-dir.txt" (
     exit /b 1
 )
 
+rem game-dir.txt is UTF-8 (written by 1-Select-Game-Folder.bat): read it with code page 65001, then restore.
+set "LARP_OLD_CP="
+for /f "tokens=2 delims=:." %%c in ('chcp') do set /a "LARP_OLD_CP=%%c"
+chcp 65001 >nul
 set /p "LARP_GAME_DIR="<"%LARP_ROOT%\game-dir.txt"
+if defined LARP_OLD_CP chcp %LARP_OLD_CP% >nul
 set "LARP_GAME_DIR=%LARP_GAME_DIR:"=%"
 if "%LARP_GAME_DIR:~-1%"=="\" set "LARP_GAME_DIR=%LARP_GAME_DIR:~0,-1%"
 set "LARP_GAME_EXE=%LARP_GAME_DIR%\game_scarlett_master.exe"
@@ -39,11 +44,11 @@ set "LARP_FRAME_GENERATION=off"
 set "LARP_TEXTURE_DETAIL=2"
 set "LARP_PRELOAD_THREADS=medium"
 set "LARP_BYTE_VIEWS=0"
-set "LARP_D3D12_DRED=1"
 
 echo Starting GTA VI - Larp Series S for an NVIDIA 6GB laptop GPU...
 echo stream_budget should be 1300 in options.ini.
 echo Frame Generation is disabled and buffer views use the compatibility path.
+echo For a device-removal report, set LARP_D3D12_DRED=1 before running this launcher.
 echo.
 
 pushd "%LARP_ROOT%"
