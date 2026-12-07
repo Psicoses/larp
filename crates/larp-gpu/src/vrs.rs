@@ -816,8 +816,61 @@ fn downsample_rate_image(
     let dst_w = src_w.div_ceil(scale);
     let dst_h = src_h.div_ceil(scale);
     let dst = target_texture(host, pass, Arc::as_ptr(src) as usize, dst_w, dst_h)?;
-
+    let src_layout = list
+        .layout_now(src)
+        .unwrap_or(D3D12_BARRIER_LAYOUT_SHADING_RATE_SOURCE.0 as u32);
     let pair = pass.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % DOWNSAMPLE_SLOTS;
+    record_downsample(
+        &host.device,
+        &list.list,
+        &list.list7,
+        pass,
+        pair,
+        Downsample {
+            src: &src.texture,
+            src_layout,
+            src_size: (src_w, src_h),
+            dst: &dst,
+            scale,
+            additional_rates,
+        },
+    );
+    // SAFETY: an open direct list on a Tier 2 device; `dst` is kept below.
+    unsafe { list5.RSSetShadingRateImage(Some(&dst)) };
+    list.keep(&src.texture);
+    list.keep(&dst);
+    #[cfg(feature = "diagnostics")]
+    crate::capture::op(std::ptr::from_ref(list) as usize, || {
+        format!("VRS IMAGE {src_w}x{src_h} -> {dst_w}x{dst_h} (conservative {scale}x downsample)")
+    });
+    Some(dst)
+}
+
+/// One downsample: a source rate image in `src_layout` into `dst` (resting in
+/// `SHADING_RATE_SOURCE`), `scale x scale` source tiles to one.
+struct Downsample<'a> {
+    src: &'a ID3D12Resource,
+    src_layout: u32,
+    src_size: (u32, u32),
+    dst: &'a ID3D12Resource,
+    scale: u32,
+    additional_rates: bool,
+}
+
+/// Records `d` onto `list` with the SRV/UAV pair `pair` of the pass's heap:
+/// views, barriers before, the dispatch, barriers after. The list is left with
+/// the pass's descriptor heap, compute root signature and pipeline set.
+fn record_downsample(
+    device: &ID3D12Device,
+    list: &ID3D12GraphicsCommandList,
+    list7: &ID3D12GraphicsCommandList7,
+    pass: &DownsamplePass,
+    pair: u32,
+    d: Downsample<'_>,
+) {
+    let (src_w, src_h) = d.src_size;
+    let dst_w = src_w.div_ceil(d.scale);
+    let dst_h = src_h.div_ceil(d.scale);
     let base_idx = pair * 2;
     let srv_desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: DXGI_FORMAT_R8_UINT,
@@ -842,12 +895,8 @@ fn downsample_rate_image(
             },
         },
     };
-
-    let src_layout = list
-        .layout_now(src)
-        .unwrap_or(D3D12_BARRIER_LAYOUT_SHADING_RATE_SOURCE.0 as u32);
     let (before_barriers, after_barriers) =
-        build_downsample_barriers(src.texture.as_raw(), src_layout, dst.as_raw());
+        build_downsample_barriers(d.src.as_raw(), d.src_layout, d.dst.as_raw());
 
     // SAFETY: live device, heap, and textures; descriptor indices lie within `DOWNSAMPLE_SLOTS * 2`.
     unsafe {
@@ -862,10 +911,8 @@ fn downsample_rate_image(
         let table_gpu = D3D12_GPU_DESCRIPTOR_HANDLE {
             ptr: gpu_start.ptr + u64::from(base_idx * pass.inc),
         };
-        host.device
-            .CreateShaderResourceView(&src.texture, Some(&srv_desc), srv_cpu);
-        host.device
-            .CreateUnorderedAccessView(&dst, None, Some(&uav_desc), uav_cpu);
+        device.CreateShaderResourceView(d.src, Some(&srv_desc), srv_cpu);
+        device.CreateUnorderedAccessView(d.dst, None, Some(&uav_desc), uav_cpu);
 
         let before_group = D3D12_BARRIER_GROUP {
             Type: D3D12_BARRIER_TYPE_TEXTURE,
@@ -874,23 +921,22 @@ fn downsample_rate_image(
                 pTextureBarriers: before_barriers.as_ptr(),
             },
         };
-        list.list7.Barrier(&[before_group]);
+        list7.Barrier(&[before_group]);
 
         let params: [u32; 6] = [
             src_w,
             src_h,
             dst_w,
             dst_h,
-            scale,
-            if additional_rates { 2 } else { 1 },
+            d.scale,
+            if d.additional_rates { 2 } else { 1 },
         ];
-        list.list.SetDescriptorHeaps(&[Some(pass.heap.clone())]);
-        list.list.SetComputeRootSignature(&pass.root);
-        list.list.SetPipelineState(&pass.pso);
-        list.list
-            .SetComputeRoot32BitConstants(0, 6, params.as_ptr().cast(), 0);
-        list.list.SetComputeRootDescriptorTable(1, table_gpu);
-        list.list.Dispatch(dst_w.div_ceil(8), dst_h.div_ceil(8), 1);
+        list.SetDescriptorHeaps(&[Some(pass.heap.clone())]);
+        list.SetComputeRootSignature(&pass.root);
+        list.SetPipelineState(&pass.pso);
+        list.SetComputeRoot32BitConstants(0, 6, params.as_ptr().cast(), 0);
+        list.SetComputeRootDescriptorTable(1, table_gpu);
+        list.Dispatch(dst_w.div_ceil(8), dst_h.div_ceil(8), 1);
 
         let after_group = D3D12_BARRIER_GROUP {
             Type: D3D12_BARRIER_TYPE_TEXTURE,
@@ -899,17 +945,8 @@ fn downsample_rate_image(
                 pTextureBarriers: after_barriers.as_ptr(),
             },
         };
-        list.list7.Barrier(&[after_group]);
-
-        list5.RSSetShadingRateImage(Some(&dst));
+        list7.Barrier(&[after_group]);
     }
-    list.keep(&src.texture);
-    list.keep(&dst);
-    #[cfg(feature = "diagnostics")]
-    crate::capture::op(std::ptr::from_ref(list) as usize, || {
-        format!("VRS IMAGE {src_w}x{src_h} -> {dst_w}x{dst_h} (conservative {scale}x downsample)")
-    });
-    Some(dst)
 }
 
 #[cfg(test)]
@@ -932,6 +969,336 @@ mod tests {
             },
             Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
             Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        }
+    }
+
+    /// The downsample pass on the real adapter: an 8x8-tile image of every
+    /// byte value, through [`record_downsample`] as the host list records it,
+    /// read back and compared with [`conservative_combine_rates`]. With the
+    /// debug layer present, it must report no error.
+    #[test]
+    #[ignore = "requires a D3D12 adapter with enhanced barriers"]
+    fn downsample_on_hardware_matches_the_cpu_combine() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+
+        const W: u32 = 243;
+        const H: u32 = 137;
+        const PITCH: u32 = 256;
+        let (dst_w, dst_h) = (W.div_ceil(2), H.div_ceil(2));
+
+        let mut debug: Option<ID3D12Debug> = None;
+        // SAFETY: plain queries; the layer is enabled before the device exists.
+        if unsafe { D3D12GetDebugInterface(&mut debug) }.is_ok()
+            && let Some(debug) = &debug
+        {
+            unsafe { debug.EnableDebugLayer() };
+        }
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: plain device creation on the default adapter.
+        unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.expect("a device");
+        let device = device.expect("a device");
+        let device10: ID3D12Device10 = device.cast().expect("ID3D12Device10");
+        let messages = device.cast::<ID3D12InfoQueue>().ok();
+        let pass = make_downsample_pass(&device).expect("the downsample pass");
+
+        let texture = |w: u32, h: u32, flags, layout| {
+            let desc = D3D12_RESOURCE_DESC1 {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: u64::from(w),
+                Height: h,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: DXGI_FORMAT_R8_UINT,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                Flags: flags,
+                ..Default::default()
+            };
+            let heap = D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_DEFAULT,
+                ..Default::default()
+            };
+            let mut t: Option<ID3D12Resource> = None;
+            // SAFETY: plain creation.
+            unsafe {
+                device10.CreateCommittedResource3(
+                    &heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    layout,
+                    None,
+                    None,
+                    None,
+                    &mut t,
+                )
+            }
+            .expect("a texture");
+            t.expect("a texture")
+        };
+        let buffer = |kind, bytes: u64| {
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: bytes,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                ..Default::default()
+            };
+            let heap = D3D12_HEAP_PROPERTIES {
+                Type: kind,
+                ..Default::default()
+            };
+            let state = if kind == D3D12_HEAP_TYPE_UPLOAD {
+                D3D12_RESOURCE_STATE_GENERIC_READ
+            } else {
+                D3D12_RESOURCE_STATE_COPY_DEST
+            };
+            let mut b: Option<ID3D12Resource> = None;
+            // SAFETY: plain creation.
+            unsafe {
+                device.CreateCommittedResource(
+                    &heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    state,
+                    None,
+                    &mut b,
+                )
+            }
+            .expect("a buffer");
+            b.expect("a buffer")
+        };
+
+        // Every byte value, so the invalid encodings are covered too.
+        let rates: Vec<u8> = (0..W * H)
+            .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
+            .collect();
+        let upload = buffer(D3D12_HEAP_TYPE_UPLOAD, u64::from(PITCH * H));
+        let readback = buffer(D3D12_HEAP_TYPE_READBACK, u64::from(PITCH * dst_h));
+        // SAFETY: the mapped upload buffer holds `PITCH * H` bytes.
+        unsafe {
+            let mut at = std::ptr::null_mut();
+            upload.Map(0, None, Some(&mut at)).expect("map");
+            for y in 0..H as usize {
+                std::ptr::copy_nonoverlapping(
+                    rates[y * W as usize..].as_ptr(),
+                    at.cast::<u8>().add(y * PITCH as usize),
+                    W as usize,
+                );
+            }
+            upload.Unmap(0, None);
+        }
+        let src = texture(
+            W,
+            H,
+            D3D12_RESOURCE_FLAG_NONE,
+            D3D12_BARRIER_LAYOUT_COPY_DEST,
+        );
+        let dst = texture(
+            dst_w,
+            dst_h,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            D3D12_BARRIER_LAYOUT_SHADING_RATE_SOURCE,
+        );
+
+        let footprint = |resource: &ID3D12Resource, w: u32, h: u32| D3D12_TEXTURE_COPY_LOCATION {
+            // SAFETY: borrowed for the copy call only.
+            pResource: unsafe { std::mem::transmute_copy(resource) },
+            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                    Offset: 0,
+                    Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                        Format: DXGI_FORMAT_R8_UINT,
+                        Width: w,
+                        Height: h,
+                        Depth: 1,
+                        RowPitch: PITCH,
+                    },
+                },
+            },
+        };
+        let subresource = |resource: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION {
+            // SAFETY: borrowed for the copy call only.
+            pResource: unsafe { std::mem::transmute_copy(resource) },
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                SubresourceIndex: 0,
+            },
+        };
+        let layout_barrier = |resource: &ID3D12Resource,
+                              from,
+                              to,
+                              sync_before,
+                              access_before,
+                              sync_after,
+                              access_after| {
+            D3D12_TEXTURE_BARRIER {
+                SyncBefore: sync_before,
+                SyncAfter: sync_after,
+                AccessBefore: access_before,
+                AccessAfter: access_after,
+                LayoutBefore: from,
+                LayoutAfter: to,
+                // SAFETY: borrowed for the barrier call only.
+                pResource: unsafe { std::mem::transmute_copy(resource) },
+                Subresources: D3D12_BARRIER_SUBRESOURCE_RANGE {
+                    IndexOrFirstMipLevel: u32::MAX,
+                    ..Default::default()
+                },
+                Flags: D3D12_TEXTURE_BARRIER_FLAG_NONE,
+            }
+        };
+        let barrier = |list7: &ID3D12GraphicsCommandList7, b: D3D12_TEXTURE_BARRIER| {
+            let group = D3D12_BARRIER_GROUP {
+                Type: D3D12_BARRIER_TYPE_TEXTURE,
+                NumBarriers: 1,
+                Anonymous: D3D12_BARRIER_GROUP_0 {
+                    pTextureBarriers: &b,
+                },
+            };
+            // SAFETY: an open list; `b` names live textures.
+            unsafe { list7.Barrier(&[group]) };
+        };
+
+        // SAFETY: plain creation and recording on live objects.
+        unsafe {
+            let queue: ID3D12CommandQueue = device
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                    Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    ..Default::default()
+                })
+                .expect("a queue");
+            let allocator: ID3D12CommandAllocator = device
+                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+                .expect("an allocator");
+            let list: ID3D12GraphicsCommandList = device
+                .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)
+                .expect("a list");
+            let list7: ID3D12GraphicsCommandList7 =
+                list.cast().expect("ID3D12GraphicsCommandList7");
+
+            list.CopyTextureRegion(&subresource(&src), 0, 0, 0, &footprint(&upload, W, H), None);
+            barrier(
+                &list7,
+                layout_barrier(
+                    &src,
+                    D3D12_BARRIER_LAYOUT_COPY_DEST,
+                    D3D12_BARRIER_LAYOUT_SHADING_RATE_SOURCE,
+                    D3D12_BARRIER_SYNC_COPY,
+                    D3D12_BARRIER_ACCESS_COPY_DEST,
+                    D3D12_BARRIER_SYNC_PIXEL_SHADING,
+                    D3D12_BARRIER_ACCESS_SHADING_RATE_SOURCE,
+                ),
+            );
+            record_downsample(
+                &device,
+                &list,
+                &list7,
+                &pass,
+                0,
+                Downsample {
+                    src: &src,
+                    src_layout: D3D12_BARRIER_LAYOUT_SHADING_RATE_SOURCE.0 as u32,
+                    src_size: (W, H),
+                    dst: &dst,
+                    scale: 2,
+                    additional_rates: true,
+                },
+            );
+            barrier(
+                &list7,
+                layout_barrier(
+                    &dst,
+                    D3D12_BARRIER_LAYOUT_SHADING_RATE_SOURCE,
+                    D3D12_BARRIER_LAYOUT_COPY_SOURCE,
+                    D3D12_BARRIER_SYNC_PIXEL_SHADING,
+                    D3D12_BARRIER_ACCESS_SHADING_RATE_SOURCE,
+                    D3D12_BARRIER_SYNC_COPY,
+                    D3D12_BARRIER_ACCESS_COPY_SOURCE,
+                ),
+            );
+            list.CopyTextureRegion(
+                &footprint(&readback, dst_w, dst_h),
+                0,
+                0,
+                0,
+                &subresource(&dst),
+                None,
+            );
+            list.Close().expect("close");
+            queue.ExecuteCommandLists(&[Some(list.cast().expect("a command list"))]);
+            let fence: ID3D12Fence = device
+                .CreateFence(0, D3D12_FENCE_FLAG_NONE)
+                .expect("a fence");
+            queue.Signal(&fence, 1).expect("signal");
+            fence
+                .SetEventOnCompletion(1, windows::Win32::Foundation::HANDLE::default())
+                .expect("wait");
+        }
+
+        let mut got = vec![0u8; (dst_w * dst_h) as usize];
+        // SAFETY: the mapped readback buffer holds `PITCH * dst_h` bytes.
+        unsafe {
+            let mut at = std::ptr::null_mut();
+            readback.Map(0, None, Some(&mut at)).expect("map");
+            for y in 0..dst_h as usize {
+                std::ptr::copy_nonoverlapping(
+                    at.cast::<u8>().add(y * PITCH as usize),
+                    got[y * dst_w as usize..].as_mut_ptr(),
+                    dst_w as usize,
+                );
+            }
+            readback.Unmap(0, None);
+        }
+        for y in 0..dst_h {
+            for x in 0..dst_w {
+                let block: Vec<u8> = [(0, 0), (1, 0), (0, 1), (1, 1)]
+                    .iter()
+                    .map(|(dx, dy)| {
+                        let sx = (x * 2 + dx).min(W - 1);
+                        let sy = (y * 2 + dy).min(H - 1);
+                        rates[(sy * W + sx) as usize]
+                    })
+                    .collect();
+                let want = conservative_combine_rates(&block, true);
+                assert_eq!(
+                    got[(y * dst_w + x) as usize],
+                    want,
+                    "tile ({x}, {y}) of {block:?}"
+                );
+            }
+        }
+        if let Some(queue) = messages {
+            // SAFETY: plain reads of the debug layer's stored messages.
+            unsafe {
+                for i in 0..queue.GetNumStoredMessages() {
+                    let mut size = 0;
+                    queue.GetMessage(i, None, &mut size).expect("message size");
+                    let mut bytes = vec![0u64; size.div_ceil(8)];
+                    let message = bytes.as_mut_ptr().cast::<D3D12_MESSAGE>();
+                    queue
+                        .GetMessage(i, Some(message), &mut size)
+                        .expect("message");
+                    let m = &*message;
+                    let text = String::from_utf8_lossy(std::slice::from_raw_parts(
+                        m.pDescription,
+                        m.DescriptionByteLength,
+                    ));
+                    assert!(
+                        m.Severity.0 > D3D12_MESSAGE_SEVERITY_ERROR.0,
+                        "debug layer: {text}"
+                    );
+                }
+            }
         }
     }
 
