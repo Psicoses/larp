@@ -9,21 +9,34 @@ Do not promote the reader to a release as supported for a pad that has no valida
 | Pad | Connection | Buttons | Sticks and calibration | Status | Tester, larp build |
 |---|---|---|---|---|---|
 | GameSir Nova (Switch mode) | USB | | | not validated | |
-| GameSir Nova (Switch mode) | Bluetooth | not exercised yet | factory calibration read; rest drift under 0.01; travel not exercised | partial | 2026-12-07, Windows 11, `live_switch_pad` |
+| GameSir Nova (Switch mode) | Bluetooth | all 14 buttons, ZL and ZR | user (left) and factory (right) calibration read; full travel; rest drift about 0.01 | validated | 2026-12-06 in game, 2026-12-07 `live_switch_pad`, Windows 11 |
 | Nintendo Switch Pro Controller | USB | | | not validated | |
 | Nintendo Switch Pro Controller | Bluetooth | | | not validated | |
 
 ## Results so far
 
-**GameSir Nova in Switch mode (reports as "Pro Controller", `057e:2009`), Bluetooth, Windows 11,
-2026-12-07.** Read with the `live_switch_pad` test:
+**GameSir Nova in Switch mode (reports as "Pro Controller", `057e:2009`), Bluetooth, Windows 11.**
 
-- Connected and sent standard reports.
-- Answered the calibration read: both sticks `factory` (centre 2048, travel 1792 each side on every
-  axis).
-- At rest for 6 s (294 samples): x +0.000 to +0.001, y -0.009 to -0.008 on both sticks; triggers 0;
-  no button.
-- Not yet exercised: full stick travel, buttons, ZL/ZR presses, the dead zone, reconnection.
+In game, 2026-12-06, without `SDL3.dll` (so this reader fed the title), with a build from before the
+calibration read was added: the pad worked. One session logged `Switch pad disconnected
+why="read failed"` and `Switch pad connected` again 20 s later.
+
+With the `live_switch_pad` test and guided variants of it, 2026-12-07:
+
+- All 14 buttons registered, and ZL and ZR went from 0 to 1.
+- Both sticks reached full travel in all four directions (lowest maximum 0.991, right stick, to the
+  right).
+- At rest: at most 0.011 off centre. With `LARP_SWITCH_DEADZONE=0.1` both sticks read 0.000.
+- Switching the pad off and on again was detected both ways.
+- Calibration: left stick `user` (centre 2048/2032), right stick `factory` (centre 2048, travel
+  1792). With a single request, three of four readings missed the left stick's user calibration and
+  fell back to the factory's. Unanswered reads are now sent again (up to five times, 250 ms apart),
+  and five readings in a row ended with both calibrations.
+
+```
+Switch pad connected id=4611686018427387904
+Switch pad stick calibration id=4611686018427387904 left="user" right="factory" calibration=Calibration { left: [Axis { centre: 2048.0, above: 2032.0, below: 2048.0 }, Axis { centre: 2032.0, above: 2048.0, below: 2032.0 }], right: [Axis { centre: 2048.0, above: 1792.0, below: 1792.0 }, Axis { centre: 2048.0, above: 1792.0, below: 1792.0 }] }
+```
 
 ## Checklist for one pad and connection
 
