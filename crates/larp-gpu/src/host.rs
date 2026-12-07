@@ -13863,6 +13863,9 @@ mod meter_tests {
     /// finds a second gone by, and `since_logged` since the last logged line.
     fn second(meter: &mut Meter, hwnd: HWND, frames: u32, since_logged: Duration) {
         for _ in 1..frames {
+            // Keep prior elapsed time (e.g. first-time `host()` init inside
+            // `hostmem::second()`) from firing a 1 s tick mid-loop.
+            meter.since = std::time::Instant::now();
             meter.frame(hwnd);
         }
         let now = std::time::Instant::now();
@@ -14008,6 +14011,9 @@ mod meter_tests {
         let lines = Arc::new(Mutex::new(Vec::new()));
         tracing::subscriber::with_default(Lines(lines.clone(), tracing::Level::DEBUG), || {
             let hwnd = window();
+            // Warm one-time `host()` init before `Meter` starts so `hostmem::second()`
+            // cannot spend >1 s / >5 s mid-test and trigger an early report tick.
+            let _ = host();
             let mut meter = Meter::new();
             {
                 // On with no game tick: counted for the diagnostics' line only.
@@ -14077,6 +14083,9 @@ mod meter_tests {
         let lines = Arc::new(Mutex::new(Vec::new()));
         tracing::subscriber::with_default(Lines(lines.clone(), tracing::Level::DEBUG), || {
             let hwnd = window();
+            // Warm one-time `host()` init before `Meter` starts so `hostmem::second()`
+            // cannot spend >1 s / >5 s mid-test and trigger an early report tick.
+            let _ = host();
             let mut meter = Meter::new();
             // 400 of each over the 40 frames of two seconds, the first
             // of which logs no line.
