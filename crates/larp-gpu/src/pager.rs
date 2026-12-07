@@ -834,16 +834,16 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
         // A chunk whose size overflows the estimate is refused: the wrapping
         // arithmetic below would fold it to a small estimate that passes the
         // budget gate, and a block (or slots) of no bytes handed out. The
-        // 64 KiB rounding is the widest add here: a size of at most
-        // u64::MAX - 0xFFFF rounds to the same value with or without the
-        // rounding, and the small branch's own add of 4095 is narrower.
+        // 64 KiB rounding is the widest add here, so after the guard a size
+        // of at most u64::MAX - 0xFFFF rounds to the same value with or
+        // without it, and the small branch's own add of 4095 is narrower.
         let Some(asked) = s.checked_add(0xFFFF) else {
             t.starve();
             refuse(REFUSED_BUDGET, s);
             return false;
         };
-        if asked.wrapping_sub(0xFFFF) < 0x10000 {
-            slots = slots.wrapping_add(((asked - 0xFFFF) & 0xF000) as u32);
+        if s.wrapping_add(4095) < 0x10000 {
+            slots = slots.wrapping_add((s.wrapping_add(4095) & 0xF000) as u32);
         } else {
             blocks = blocks.wrapping_add(asked & !0xFFFF);
         }
@@ -1521,6 +1521,88 @@ mod tests {
         let (base, size) = (ARENA[0].load(Relaxed), ARENA[1].load(Relaxed));
         assert!(at(0) >= base && at(0) < base + size);
         assert!(at(1) >= base && at(1) < base + size);
+    }
+
+    /// The estimate a map of `sizes` costs the title's budget: the small
+    /// chunks' 4 KiB round-up summed in 32 bits, the big ones by their 64
+    /// KiB, then the slots folded up to whole 64 KiB pages.
+    fn estimate(sizes: &[u64]) -> u64 {
+        let (mut slots, mut blocks) = (0u32, 0u64);
+        for &s in sizes {
+            if s.wrapping_add(4095) < 0x10000 {
+                slots = slots.wrapping_add((s.wrapping_add(4095) & 0xF000) as u32);
+            } else {
+                blocks = blocks.wrapping_add(s.wrapping_add(0xFFFF) & !0xFFFF);
+            }
+        }
+        blocks.wrapping_add(u64::from(slots.wrapping_add(0xFFFF) & 0xFFFF_0000))
+    }
+
+    /// The boundary sizes around the 4 KiB and 64 KiB edges: the small
+    /// branch's round-up (`(s + 4095) & 0xF000`) and its gate (`s + 4095 <
+    /// 0x10000`, not `s < 0x10000`) are what these pin down.
+    #[test]
+    fn alloc_map_small_chunk_boundaries() {
+        let _serial = serial_test();
+        // Sixteen chunks of the size: the small branch's round-up summed in
+        // 32 bits, then folded up to whole 64 KiB pages. A chunk of 1 byte
+        // contributes 4 KiB here and none at all if the size is floored to a
+        // 4 KiB boundary, so the fold lands a page lower.
+        let table: &[(u64, u64)] = &[
+            (1, 65536),
+            (4095, 65536),
+            (4096, 65536),
+            (4097, 131072),
+            (8191, 131072),
+            (61440, 983040),
+            (61441, 1048576),
+            (61442, 1048576),
+            (65535, 1048576),
+        ];
+        for &(s, est) in table {
+            let sizes = vec![s; 16];
+            assert_eq!(estimate(&sizes), est, "the estimate of sixteen {s}-byte chunks");
+            // The estimate never counts less than what the hand-out takes, so
+            // a map that fits its budget cannot over-commit it.
+            let hand_out = if s < BIG {
+                // Sixteen chunks of up to a page's slots each: the pages they
+                // fill, at 64 KiB a page.
+                u64::from((16 * slots_for(s) + 15) / 16) * (PAGE as u64)
+            } else {
+                16 * round64k(s)
+            };
+            assert!(est >= hand_out, "size {s}: estimate {est} < hand-out {hand_out}");
+            // A budget just under the estimate refuses the map outright.
+            T_USED.store(0, Relaxed);
+            T_BUDGET.store(est - 1, Relaxed);
+            T_STARVED.store(0, Relaxed);
+            let mut map = test_map(&sizes);
+            // SAFETY: the map the test owns: a live header and its chunks.
+            assert!(!unsafe { alloc_map(map.as_mut_ptr()) }, "size {s} passed a budget of {}", est - 1);
+            assert_eq!(T_STARVED.load(Relaxed), 1, "size {s}");
+            assert_eq!(T_USED.load(Relaxed), 0, "size {s}");
+        }
+    }
+
+    /// The budget sitting between the estimate and the actual use: 250 chunks
+    /// of 4,095 bytes estimate to 1,024,000 bytes of slots, which folds up to
+    /// one 64 KiB page, so with the 1 MiB block the estimate is 2 MiB and a
+    /// 1 MiB budget refuses the map. Floored to a 4 KiB boundary each of them
+    /// contributes nothing, the estimate is the 1 MiB block alone, and it
+    /// passes that budget while the hand-out commits 2 MiB.
+    #[test]
+    fn alloc_map_refuses_when_budget_sits_below_the_use() {
+        let _serial = serial_test();
+        let mut sizes = vec![4095u64; 250];
+        sizes.push(1 << 20);
+        T_USED.store(0, Relaxed);
+        T_BUDGET.store(1 << 20, Relaxed);
+        let mut map = test_map(&sizes);
+        // SAFETY: the map the test owns: a live header and its chunks.
+        assert!(!unsafe { alloc_map(map.as_mut_ptr()) });
+        // Refused at the gate: nothing was handed out, and the title is told.
+        assert_eq!(T_USED.load(Relaxed), 0);
+        assert_eq!(T_STARVED.load(Relaxed), 1);
     }
 
     #[test]
