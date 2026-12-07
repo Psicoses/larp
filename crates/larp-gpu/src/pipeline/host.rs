@@ -7,7 +7,9 @@
 
 use std::collections::HashMap;
 use std::ffi::{CStr, CString};
-use std::sync::{Arc, LazyLock, OnceLock, RwLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, Once, OnceLock, RwLock};
+use std::time::{Duration, Instant};
 
 use larp_shader::emit::{ROOT_CBV_SPACE, SAMPLER_SPACE, USER_DATA_SPACE};
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
@@ -21,6 +23,84 @@ use crate::host::host;
 #[cfg(test)]
 #[path = "host/tests.rs"]
 mod tests;
+
+/// How long one host pipeline may take before the watchdog names it. The
+/// first compile of a large shader takes seconds; a call that has not
+/// returned after this many is the one a run stops at.
+const COMPILE_TOO_LONG: Duration = Duration::from_secs(20);
+
+/// The pipelines the driver is compiling right now, and since when.
+///
+/// A pipeline is made by a call into the driver's compiler that does not
+/// return until the driver is done with it. A call that never returns
+/// therefore leaves nothing in the log: the title sits at its menu, the
+/// pipeline counts stay where they are, and the only sign is memory that
+/// keeps growing. A watchdog thread names the pipeline instead, so a run
+/// that stops at one can be told which one it is (its shader hashes go in
+/// `LARP_LEAVE_OUT` to skip it and get past).
+static COMPILING: Mutex<Vec<(u64, String, Instant)>> = Mutex::new(Vec::new());
+static COMPILING_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Marks `what` as being compiled until the returned guard is dropped, and
+/// starts (once) the watchdog that reports one that takes too long.
+fn compiling(what: &str) -> Compiling {
+    let id = COMPILING_ID.fetch_add(1, Ordering::Relaxed);
+    COMPILING
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push((id, what.to_owned(), Instant::now()));
+    watch_compiling();
+    Compiling(id)
+}
+
+struct Compiling(u64);
+
+impl Drop for Compiling {
+    fn drop(&mut self) {
+        let mut held = COMPILING.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(i) = held.iter().position(|e| e.0 == self.0) {
+            held.swap_remove(i);
+        }
+    }
+}
+
+fn watch_compiling() {
+    static STARTED: Once = Once::new();
+    STARTED.call_once(|| {
+        let spawned = std::thread::Builder::new()
+            .name("larp-pipeline-watch".into())
+            .spawn(|| {
+                let mut told: std::collections::HashSet<String> = std::collections::HashSet::new();
+                loop {
+                    std::thread::sleep(Duration::from_secs(5));
+                    let held = COMPILING.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut worst: Option<(Duration, String)> = None;
+                    for (_, what, since) in held.iter() {
+                        let waited = since.elapsed();
+                        if waited >= COMPILE_TOO_LONG
+                            && worst.as_ref().is_none_or(|w| waited > w.0)
+                        {
+                            worst = Some((waited, what.clone()));
+                        }
+                    }
+                    drop(held);
+                    if let Some((waited, what)) = worst
+                        && told.insert(what.clone())
+                    {
+                        tracing::warn!(
+                            shaders = what,
+                            seconds = waited.as_secs(),
+                            "host pipeline: the driver has been compiling this one for too long (a run that \
+                             stops at one pipeline names it here; its shader hashes go in LARP_LEAVE_OUT)"
+                        );
+                    }
+                }
+            });
+        if spawned.is_err() {
+            tracing::warn!("host pipeline: the compile watchdog did not start");
+        }
+    });
+}
 
 /// A stream's graphics state, owned (the title's stream lives only for the
 /// creation call). Subobjects the stream leaves out keep D3D12's defaults.
@@ -865,6 +945,7 @@ impl HostPipeline {
             // Before the host compiles it: a crash in the driver's compiler
             // leaves this line without the "made" line after it.
             tracing::trace!(?shaders, "host pipeline: creating");
+            let _compiling = compiling(&format!("{shaders:?}"));
             let made = super::blobs::pipeline(
                 &name,
                 "compute",
@@ -1010,7 +1091,9 @@ impl HostPipeline {
             Some(gs) => super::blobs::name("graphics rectangles", &root_blob, &[dxil(0), dxil(1), &gs[..]], &state),
             None => super::blobs::name("graphics", &root_blob, &[dxil(0), dxil(1)], &state),
         };
+        let compiling_what = format!("{shaders:?}");
         let make = |desc: &D3D12_GRAPHICS_PIPELINE_STATE_DESC, name: &str| {
+            let _compiling = compiling(&compiling_what);
             if depth_bounds {
                 return graphics_depth_bounds_pipeline(&host.device, &root, desc, g.depth1(), name);
             }
