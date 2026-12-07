@@ -74,15 +74,7 @@ fn watch_compiling() {
                 loop {
                     std::thread::sleep(Duration::from_secs(5));
                     let held = COMPILING.lock().unwrap_or_else(|e| e.into_inner());
-                    let mut worst: Option<(Duration, String)> = None;
-                    for (_, what, since) in held.iter() {
-                        let waited = since.elapsed();
-                        if waited >= COMPILE_TOO_LONG
-                            && worst.as_ref().is_none_or(|w| waited > w.0)
-                        {
-                            worst = Some((waited, what.clone()));
-                        }
-                    }
+                    let worst = overdue(&held, COMPILE_TOO_LONG);
                     drop(held);
                     if let Some((waited, what)) = worst
                         && told.insert(what.clone())
@@ -100,6 +92,59 @@ fn watch_compiling() {
             tracing::warn!("host pipeline: the compile watchdog did not start");
         }
     });
+}
+
+/// The compile that has been running longest past `threshold`, if any.
+///
+/// Split out from [`watch_compiling`] so what counts as "too long" can be
+/// tested without a driver: the caller decides the threshold and when to
+/// look, and the answer is picked from entries it passes in.
+fn overdue(held: &[(u64, String, Instant)], threshold: Duration) -> Option<(Duration, String)> {
+    let mut worst: Option<(Duration, String)> = None;
+    for (_, what, since) in held {
+        let waited = since.elapsed();
+        if waited >= threshold && worst.as_ref().is_none_or(|w| waited > w.0) {
+            worst = Some((waited, what.clone()));
+        }
+    }
+    worst
+}
+
+#[cfg(test)]
+mod watchdog_tests {
+    use super::overdue;
+    use std::time::{Duration, Instant};
+
+    fn held(since: Duration) -> Vec<(u64, String, Instant)> {
+        vec![(1, "[compute abc]".to_owned(), Instant::now() - since)]
+    }
+
+    #[test]
+    fn nothing_is_overdue_when_every_compile_is_young() {
+        assert_eq!(overdue(&held(Duration::from_secs(1)), Duration::from_secs(20)), None);
+    }
+
+    #[test]
+    fn a_compile_past_the_threshold_is_named() {
+        let named = overdue(&held(Duration::from_secs(25)), Duration::from_secs(20));
+        assert_eq!(named.map(|(_, what)| what), Some("[compute abc]".to_owned()));
+    }
+
+    #[test]
+    fn the_longest_waiting_compile_is_the_one_named() {
+        let now = Instant::now();
+        let held = vec![
+            (1, "young".to_owned(), now - Duration::from_secs(21)),
+            (2, "oldest".to_owned(), now - Duration::from_secs(40)),
+            (3, "middle".to_owned(), now - Duration::from_secs(30)),
+        ];
+        assert_eq!(overdue(&held, Duration::from_secs(20)).map(|(_, w)| w), Some("oldest".to_owned()));
+    }
+
+    #[test]
+    fn an_empty_set_has_nothing_overdue() {
+        assert_eq!(overdue(&[], Duration::from_secs(20)), None);
+    }
 }
 
 /// A stream's graphics state, owned (the title's stream lives only for the
@@ -945,14 +990,20 @@ impl HostPipeline {
             // Before the host compiles it: a crash in the driver's compiler
             // leaves this line without the "made" line after it.
             tracing::trace!(?shaders, "host pipeline: creating");
-            let _compiling = compiling(&format!("{shaders:?}"));
+            // Only around the driver's call: `blobs::pipeline` looks the blob
+            // up, reads and validates it before it calls this closure, and a
+            // slow read is not a compile and must not be reported as one.
+            let compiling_what = format!("{shaders:?}");
             let made = super::blobs::pipeline(
                 &name,
                 "compute",
-                // SAFETY: the description points at live data; the cached
-                // blob outlives the call.
-                |cached| unsafe {
-                    host.device.CreateComputePipelineState(&*with_cached(&desc, cached, |d, c| d.CachedPSO = c))
+                |cached| {
+                    let _compiling = compiling(&compiling_what);
+                    // SAFETY: the description points at live data; the cached
+                    // blob outlives the call.
+                    unsafe {
+                        host.device.CreateComputePipelineState(&*with_cached(&desc, cached, |d, c| d.CachedPSO = c))
+                    }
                 },
             );
             let pso = match made {
@@ -1010,7 +1061,17 @@ impl HostPipeline {
             // Before the host compiles it: a crash in the driver's compiler
             // leaves this line without the "made" line after it.
             tracing::trace!(?shaders, "host pipeline: creating");
-            let pso = match mesh_pipeline(&host.device, &root, code(0), code(1), g, sample_mask, depth_bounds, &name) {
+            let pso = match mesh_pipeline(
+                &host.device,
+                &root,
+                code(0),
+                code(1),
+                g,
+                sample_mask,
+                depth_bounds,
+                &name,
+                &format!("{shaders:?}"),
+            ) {
                 Ok(pso) => pso,
                 // Its blob is on disk: not made now (`super::blobs::unless_on_disk`).
                 Err(_) if super::blobs::passed_over() => return None,
@@ -1093,17 +1154,22 @@ impl HostPipeline {
         };
         let compiling_what = format!("{shaders:?}");
         let make = |desc: &D3D12_GRAPHICS_PIPELINE_STATE_DESC, name: &str| {
-            let _compiling = compiling(&compiling_what);
             if depth_bounds {
-                return graphics_depth_bounds_pipeline(&host.device, &root, desc, g.depth1(), name);
+                return graphics_depth_bounds_pipeline(&host.device, &root, desc, g.depth1(), name, &compiling_what);
             }
             super::blobs::pipeline(
                 name,
                 "graphics",
-                // SAFETY: the description points at live data; the cached
-                // blob outlives the call.
-                |cached| unsafe {
-                    host.device.CreateGraphicsPipelineState(&*with_cached(desc, cached, |d, c| d.CachedPSO = c))
+                |cached| {
+                    // Only around the driver's call: the blob is read and
+                    // validated before this closure, and a slow read is not a
+                    // compile and must not be reported as one.
+                    let _compiling = compiling(&compiling_what);
+                    // SAFETY: the description points at live data; the cached
+                    // blob outlives the call.
+                    unsafe {
+                        host.device.CreateGraphicsPipelineState(&*with_cached(desc, cached, |d, c| d.CachedPSO = c))
+                    }
                 },
             )
         };
@@ -1229,6 +1295,7 @@ fn stream_pipeline<S>(
     stream: &mut S,
     name: &str,
     kind: &str,
+    what: &str,
 ) -> windows::core::Result<ID3D12PipelineState> {
     use windows::core::Interface;
     /// The stream with a cached pipeline after its subobjects
@@ -1253,22 +1320,27 @@ fn stream_pipeline<S>(
     super::blobs::pipeline(
         name,
         kind,
-        |cached| match cached {
-            // SAFETY: the stream holds whole subobjects pointing at live data.
-            None => unsafe { device.CreatePipelineState(&desc) },
-            Some(_) => {
-                let mut with = Cached {
-                    // SAFETY: subobjects of plain data and borrowed
-                    // pointers, copied bit for bit and never dropped.
-                    stream: std::mem::ManuallyDrop::new(unsafe { std::ptr::read(&*stream) }),
-                    cached: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CACHED_PSO, cached_pso(cached)),
-                };
-                let desc = D3D12_PIPELINE_STATE_STREAM_DESC {
-                    SizeInBytes: size_of::<Cached<S>>(),
-                    pPipelineStateSubobjectStream: std::ptr::from_mut(&mut with).cast(),
-                };
-                // SAFETY: as above; the cached blob outlives the call.
-                unsafe { device.CreatePipelineState(&desc) }
+        |cached| {
+            // Only around the driver's call: the blob is read and validated
+            // before this closure, and a slow read is not a compile.
+            let _compiling = compiling(what);
+            match cached {
+                // SAFETY: the stream holds whole subobjects pointing at live data.
+                None => unsafe { device.CreatePipelineState(&desc) },
+                Some(_) => {
+                    let mut with = Cached {
+                        // SAFETY: subobjects of plain data and borrowed
+                        // pointers, copied bit for bit and never dropped.
+                        stream: std::mem::ManuallyDrop::new(unsafe { std::ptr::read(&*stream) }),
+                        cached: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CACHED_PSO, cached_pso(cached)),
+                    };
+                    let desc = D3D12_PIPELINE_STATE_STREAM_DESC {
+                        SizeInBytes: size_of::<Cached<S>>(),
+                        pPipelineStateSubobjectStream: std::ptr::from_mut(&mut with).cast(),
+                    };
+                    // SAFETY: as above; the cached blob outlives the call.
+                    unsafe { device.CreatePipelineState(&desc) }
+                }
             }
         },
     )
@@ -1301,6 +1373,7 @@ fn graphics_depth_bounds_pipeline(
     d: &D3D12_GRAPHICS_PIPELINE_STATE_DESC,
     depth: D3D12_DEPTH_STENCIL_DESC1,
     name: &str,
+    what: &str,
 ) -> windows::core::Result<ID3D12PipelineState> {
     use windows::core::Interface;
     #[repr(C)]
@@ -1345,13 +1418,13 @@ fn graphics_depth_bounds_pipeline(
     };
     if d.GS.pShaderBytecode.is_null() {
         let mut stream = base;
-        stream_pipeline(device, &mut stream, name, "graphics")
+        stream_pipeline(device, &mut stream, name, "graphics", what)
     } else {
         let mut stream = StreamGs {
             base,
             gs: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS, d.GS),
         };
-        stream_pipeline(device, &mut stream, name, "graphics")
+        stream_pipeline(device, &mut stream, name, "graphics", what)
     }
 }
 
@@ -1371,6 +1444,7 @@ fn mesh_pipeline(
     sample_mask: u32,
     depth_bounds: bool,
     name: &str,
+    what: &str,
 ) -> windows::core::Result<ID3D12PipelineState> {
     use windows::core::Interface;
     #[repr(C)]
@@ -1404,7 +1478,7 @@ fn mesh_pipeline(
                 D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
             ),
         };
-        stream_pipeline(device, &mut stream, name, "mesh")
+        stream_pipeline(device, &mut stream, name, "mesh", what)
     };
     if depth_bounds {
         let mut stream = Stream {
@@ -1423,7 +1497,7 @@ fn mesh_pipeline(
                 D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
             ),
         };
-        stream_pipeline(device, &mut stream, name, "mesh")
+        stream_pipeline(device, &mut stream, name, "mesh", what)
     } else {
         build(Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, g.depth))
     }
