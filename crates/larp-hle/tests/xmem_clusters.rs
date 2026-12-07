@@ -6,8 +6,9 @@ use larp_hle::modules::xmem::{
 };
 use windows_sys::Win32::Foundation::{ERROR_INVALID_PARAMETER, GetLastError};
 use windows_sys::Win32::System::Memory::{
-    MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_READONLY,
-    PAGE_READWRITE, VirtualFree, VirtualQuery,
+    MEM_COMMIT, MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE,
+    MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE,
+    VirtualFree, VirtualQuery,
 };
 
 const PAGE: usize = 64 << 10;
@@ -127,4 +128,97 @@ fn supports_cluster_heads_and_preserves_xmem_alias_protection() {
     release_placeholder(small, 2 * CLUSTER);
     assert_ne!(XMemFreePhysicalPages(pages.len() - 1, pages.as_ptr()), 0);
     assert_ne!(XMemFreePhysicalPages(ordinary.len(), ordinary.as_ptr()), 0);
+}
+
+#[test]
+fn placeholder_subrange_replacement_preserves_trailing_tail_metadata() {
+    let clustered = allocate::<PAGES_PER_CLUSTER>(XMEM_2MB_CLUSTERS);
+    let ordinary = allocate::<1>(XMEM_CPU);
+
+    // Reserve a 3-cluster (6 MiB) clustered read-only range.
+    let outer = XMemVirtualAlloc(
+        std::ptr::null_mut(),
+        3 * CLUSTER,
+        MEM_RESERVE | MEM_2MB_PAGES,
+        XMEM_CPU | XMEM_MAPPABLE,
+        PAGE_READONLY,
+    );
+    assert!(!outer.is_null());
+    let mid = outer.wrapping_byte_add(CLUSTER);
+    let tail = outer.wrapping_byte_add(2 * CLUSTER);
+
+    // Split the middle 2 MiB and replace it with a 64 KiB read-write sub-reservation.
+    // SAFETY: `mid` is a 2 MiB interior sub-range of the `outer` placeholder.
+    assert_ne!(unsafe { VirtualFree(mid, CLUSTER, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) }, 0);
+    assert_eq!(
+        XMemVirtualAlloc(
+            mid,
+            CLUSTER,
+            MEM_REPLACE_PLACEHOLDER | MEM_64K_PAGES,
+            XMEM_CPU | XMEM_MAPPABLE,
+            PAGE_READWRITE,
+        ),
+        mid
+    );
+
+    // The trailing tail must still carry the outer reservation's clustered + read-only metadata.
+    assert_eq!(XMemMapPhysicalPages(tail, 1, &clustered[0]), tail);
+    let tail_info = query(tail);
+    assert_eq!((tail_info.State, tail_info.Protect), (MEM_COMMIT, PAGE_READONLY));
+
+    // The replaced middle sub-range uses its own 64 KiB read-write metadata.
+    assert_eq!(XMemMapPhysicalPages(mid, 1, &ordinary[0]), mid);
+    let mid_info = query(mid);
+    assert_eq!((mid_info.State, mid_info.Protect), (MEM_COMMIT, PAGE_READWRITE));
+    // SAFETY: `mid` is mapped read-write.
+    unsafe { mid.cast::<u8>().write(0x5a) };
+    assert_eq!(unsafe { mid.cast::<u8>().read() }, 0x5a);
+
+    // The leading prefix also retains the outer reservation's clustered + read-only metadata.
+    assert_eq!(XMemMapPhysicalPages(outer, 1, &clustered[0]), outer);
+    let head_info = query(outer);
+    assert_eq!((head_info.State, head_info.Protect), (MEM_COMMIT, PAGE_READONLY));
+
+    assert_eq!(XMemMapPhysicalPages(outer, 1, std::ptr::null()), outer);
+    assert_eq!(XMemMapPhysicalPages(mid, 1, std::ptr::null()), mid);
+    assert_eq!(XMemMapPhysicalPages(tail, 1, std::ptr::null()), tail);
+    release_placeholder(outer, 3 * CLUSTER);
+    assert_ne!(XMemFreePhysicalPages(clustered.len(), clustered.as_ptr()), 0);
+    assert_ne!(XMemFreePhysicalPages(ordinary.len(), ordinary.as_ptr()), 0);
+}
+
+#[test]
+fn noaccess_and_guard_protections_map_with_sanitized_view_protection() {
+    let page = allocate::<1>(XMEM_CPU);
+
+    for (asked, expected) in [
+        (0u32, PAGE_READWRITE),
+        (PAGE_NOACCESS, PAGE_READWRITE),
+        (PAGE_READWRITE | PAGE_GUARD, PAGE_READWRITE),
+        (PAGE_READONLY | PAGE_GUARD, PAGE_READONLY),
+    ] {
+        let at = XMemVirtualAlloc(
+            std::ptr::null_mut(),
+            PAGE,
+            MEM_RESERVE | MEM_64K_PAGES,
+            XMEM_CPU | XMEM_MAPPABLE,
+            asked,
+        );
+        assert!(!at.is_null(), "reserve failed for protect={asked:#x}");
+        assert_eq!(
+            XMemMapPhysicalPages(at, 1, page.as_ptr()),
+            at,
+            "MapViewOfFile3 failed for asked protect={asked:#x}"
+        );
+        let info = query(at);
+        assert_eq!(
+            (info.State, info.Protect),
+            (MEM_COMMIT, expected),
+            "unexpected view protection for asked={asked:#x}"
+        );
+        assert_eq!(XMemMapPhysicalPages(at, 1, std::ptr::null()), at);
+        release_placeholder(at, PAGE);
+    }
+
+    assert_ne!(XMemFreePhysicalPages(page.len(), page.as_ptr()), 0);
 }

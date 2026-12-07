@@ -266,6 +266,18 @@ const PAGES_64K: u32 = PAGES_2M | PAGES_64K_BIT;
 /// The host's protection constants and `PAGE_GUARD`. Above them the console
 /// adds GPU access bits (0x800-0x40000). Write-combining and uncached are
 /// dropped too: our GPU side reads this memory through the CPU.
+/// Sanitizes a host page protection for `MapViewOfFile3` / `VirtualAlloc`:
+/// strips `PAGE_GUARD` and falls back `0` or `PAGE_NOACCESS` to `PAGE_READWRITE`,
+/// because `MapViewOfFile3` rejects `PAGE_NOACCESS` and `PAGE_GUARD` with
+/// `ERROR_INVALID_PARAMETER`.
+fn view_protect(protect: u32) -> u32 {
+    use windows_sys::Win32::System::Memory::PAGE_GUARD;
+    match protect & HOST_PROTECTION & !PAGE_GUARD {
+        0 | PAGE_NOACCESS => PAGE_READWRITE,
+        p => p,
+    }
+}
+
 const HOST_PROTECTION: u32 = 0x1ff;
 /// XMem flags of memory both processors reach: all of ours.
 const GRAPHICS: u64 = 3;
@@ -391,16 +403,16 @@ pub extern "system" fn XMemVirtualAlloc(
     // Windows needs a placeholder under a pagefile view. Keep the title's
     // page size and protection for the view that will replace it.
     let placeholder = clustered || (kind & PAGES_64K == PAGES_64K && kind & MEM_COMMIT == 0);
-    let reservation = Reservation {
+    let reservation = PhysicalReservation {
         size,
         clustered,
-        protect: if explicit_mapping && placeholder { protect } else { PAGE_READWRITE },
+        protect: if explicit_mapping && placeholder { view_protect(protect) } else { PAGE_READWRITE },
     };
     if placeholder {
         if kind & MEM_REPLACE_PLACEHOLDER != 0 {
             // Part of a placeholder the title split: it stays one.
             if explicit_mapping {
-                physical().reservations.insert(base as usize, reservation);
+                physical().set_reservation(base as usize, reservation);
             }
             larp_gpu::regions::reserved(base as usize, size, asked_kind, flags, asked_protect, true);
             return base;
@@ -501,9 +513,9 @@ pub extern "system" fn XMemVirtualAlloc(
     // (`Physical::wanted`).
     if !at.is_null() && kind & MEM_RESERVE != 0 {
         if kind & MEM_RESERVE_PLACEHOLDER != 0 {
-            physical().reservations.insert(at as usize, reservation);
+            physical().set_reservation(at as usize, reservation);
         } else {
-            physical().reservations.remove(&(at as usize));
+            physical().remove_reservation(at as usize, size);
         }
     }
     at
@@ -819,7 +831,8 @@ pub fn alias_pool_pages(count: usize) {
         // The pool's pages are never marked in `Section`'s committed bits
         // (`commit` returns at once for the pool), so none is left unset here
         // for a later `commit` to trust.
-        if unsafe { VirtualAlloc(page as *const c_void, 0x1000, MEM_COMMIT, PAGE_READWRITE) }.is_null() {
+        let commit_protect = view_protect(info.AllocationProtect);
+        if unsafe { VirtualAlloc(page as *const c_void, 0x1000, MEM_COMMIT, commit_protect) }.is_null() {
             return EXCEPTION_CONTINUE_SEARCH;
         }
         let n = ALIAS_POOL_TOUCHED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
@@ -905,7 +918,7 @@ struct Page {
 }
 
 #[derive(Clone, Copy)]
-struct Reservation {
+struct PhysicalReservation {
     size: usize,
     clustered: bool,
     protect: u32,
@@ -917,7 +930,7 @@ struct Physical {
     pages: HashMap<usize, Page>,
     /// The title's reservations that take physical pages, by base: their
     /// length ([`Physical::wanted`]).
-    reservations: BTreeMap<usize, Reservation>,
+    reservations: BTreeMap<usize, PhysicalReservation>,
     /// Mapped views by address: their length and what they show.
     views: BTreeMap<usize, (usize, Slice)>,
     /// The placeholders known to cover exactly a range (`map` needs no
@@ -1015,9 +1028,51 @@ impl Physical {
         self.reservation(address).map(|(base, _)| (address - base) / PAGE)
     }
 
-    fn reservation(&self, address: usize) -> Option<(usize, Reservation)> {
+    fn reservation(&self, address: usize) -> Option<(usize, PhysicalReservation)> {
         let (&base, &r) = self.reservations.range(..=address).next_back()?;
         (address - base < r.size).then_some((base, r))
+    }
+
+    /// Removes or trims any recorded physical-page reservation overlapping
+    /// `[base, base + len)`, preserving any leading prefix and trailing tail.
+    fn remove_reservation(&mut self, base: usize, len: usize) {
+        if len == 0 {
+            return;
+        }
+        let end = base.saturating_add(len);
+        if let Some((&at, &r)) = self.reservations.range(..=base).next_back() {
+            let past = at.saturating_add(r.size);
+            if past > base {
+                self.reservations.remove(&at);
+                if at < base {
+                    self.reservations.insert(at, PhysicalReservation { size: base - at, ..r });
+                }
+                if past > end {
+                    self.reservations.insert(end, PhysicalReservation { size: past - end, ..r });
+                }
+            }
+        }
+        let overlapping: Vec<(usize, PhysicalReservation)> = self
+            .reservations
+            .range(base..end)
+            .map(|(&at, &r)| (at, r))
+            .collect();
+        for (at, r) in overlapping {
+            self.reservations.remove(&at);
+            let past = at.saturating_add(r.size);
+            if past > end {
+                self.reservations.insert(end, PhysicalReservation { size: past - end, ..r });
+            }
+        }
+    }
+
+    /// Records `reservation` over `[base, base + reservation.size)`, splitting
+    /// or trimming any overlapping reservation so outer prefixes/tails stay intact.
+    fn set_reservation(&mut self, base: usize, reservation: PhysicalReservation) {
+        self.remove_reservation(base, reservation.size);
+        if reservation.size > 0 {
+            self.reservations.insert(base, reservation);
+        }
     }
 
     /// The cluster head must be aligned, come from a clustered allocation,
