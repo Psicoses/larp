@@ -18,6 +18,7 @@
 //        probe.exe agility    the Agility runtime: put D3D12\D3D12Core.dll beside probe.exe
 //        probe.exe ver        prints the D3D12SDKVersion that D3D12Core.dll exports, which is
 //                             the value D3D12SDKVersion below has to hold
+//        probe.exe selftest   checks the shader-model candidate sequence without a device
 //
 // `0x887e0003` (DXGI_ERROR_SDK_COMPONENT_MISSING) from D3D12CreateDevice in agility mode means
 // that version and the DLL beside the exe disagree. D3D12Core.dll 1.620.2 exports 620.
@@ -49,6 +50,53 @@ static const char* sm_name(UINT v) {
     }
 }
 
+// Every model `sm_name()` can describe, highest first, and **inclusive of 6.0**: the query answers
+// with the highest model the runtime *and* the adapter support, so the sequence has to reach the
+// lowest model we can still name. An exclusive lower bound (`m > 0x60`) never asked for 6.0 and
+// printed `0x00 (unknown)` on a device whose ceiling is exactly 6.0.
+static const UINT kShaderModels[] = { 0x69, 0x68, 0x67, 0x66, 0x65, 0x64, 0x63, 0x62, 0x61, 0x60 };
+
+// `ask(m, q)` performs the query for candidate `m` and answers whether the runtime accepted it;
+// the supported model is read back from `q`, as the API defines. The device call sits behind this
+// so `--selftest` can drive the same sequence with scripted answers.
+template <typename Ask>
+static UINT highest_shader_model(Ask ask) {
+    for (UINT m : kShaderModels) {
+        D3D12_FEATURE_DATA_SHADER_MODEL q = { (D3D_SHADER_MODEL)m };
+        if (ask(m, q) && q.HighestShaderModel >= m) return q.HighestShaderModel;
+    }
+    return 0;
+}
+
+// `probe.exe selftest`: the candidate sequence, without a device. Covers both ends of the range --
+// a 6.0-only runtime is exactly the case the exclusive bound got wrong -- plus "nothing answered".
+static int selftest() {
+    struct Case { UINT ceiling; UINT want; };
+    static const Case cases[] = {
+        { 0x60, 0x60 },  // lowest model sm_name() knows: must not fall through to 0
+        { 0x61, 0x61 },
+        { 0x65, 0x65 },  // the Windows 10 inbox ceiling
+        { 0x68, 0x68 },  // what Agility 1.620.2 reports
+        { 0x69, 0x69 },  // top of the sequence
+        { 0x00, 0x00 },  // a runtime that accepts nothing
+    };
+    int failed = 0;
+    for (const Case& c : cases) {
+        UINT got = highest_shader_model(
+            [&](UINT m, D3D12_FEATURE_DATA_SHADER_MODEL& q) {
+                if (c.ceiling == 0 || m > c.ceiling) return false;  // refused above the ceiling
+                q.HighestShaderModel = (D3D_SHADER_MODEL)c.ceiling; // and reported back below it
+                return true;
+            });
+        bool ok = got == c.want;
+        printf("selftest ceiling = %-7s got = %-7s want = %-7s %s\n",
+               sm_name(c.ceiling), sm_name(got), sm_name(c.want), ok ? "ok" : "FAIL");
+        if (!ok) ++failed;
+    }
+    printf("selftest = %s\n", failed ? "FAILED" : "passed");
+    return failed ? 1 : 0;
+}
+
 // Mirrors `enhanced_barriers()`: what makes an adapter a candidate rather than just present.
 static bool has_enhanced_barriers(ID3D12Device* device) {
     D3D12_FEATURE_DATA_D3D12_OPTIONS12 o = {};
@@ -73,6 +121,8 @@ static ID3D12Device* make_device(PFN_D3D12CreateDevice create, IDXGIAdapter1* ad
 }
 
 int main(int argc, char** argv) {
+    if (argc > 1 && _stricmp(argv[1], "selftest") == 0) return selftest();
+
     if (argc > 1 && _stricmp(argv[1], "ver") == 0) {
         HMODULE core = LoadLibraryW(L".\\D3D12\\D3D12Core.dll");
         if (!core) { printf("ERROR = cannot load D3D12Core.dll\n"); return 1; }
@@ -148,15 +198,10 @@ int main(int argc, char** argv) {
 
     // D3D12_FEATURE_SHADER_MODEL answers with the highest model the runtime *and* the adapter
     // support, so it has to be asked high and read back: the same card answers 6.5 without an
-    // Agility runtime and 6.8 with one.
-    UINT best = 0;
-    for (UINT m = 0x69; m > 0x60; --m) {
-        D3D12_FEATURE_DATA_SHADER_MODEL q = { (D3D_SHADER_MODEL)m };
-        if (SUCCEEDED(ask(D3D12_FEATURE_SHADER_MODEL, &q, sizeof(q))) && q.HighestShaderModel >= m) {
-            best = q.HighestShaderModel;
-            break;
-        }
-    }
+    // Agility runtime and 6.8 with one. The sequence reaches 6.0, the lowest model we can name.
+    UINT best = highest_shader_model([&](UINT m, D3D12_FEATURE_DATA_SHADER_MODEL& q) {
+        return SUCCEEDED(ask(D3D12_FEATURE_SHADER_MODEL, &q, sizeof(q))) && q.HighestShaderModel >= m;
+    });
     printf("HighestShaderModel = 0x%02x (%s)\n", best, sm_name(best));
 
     // Hard requirements, in the order `host.rs` checks them.
