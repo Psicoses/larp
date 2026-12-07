@@ -423,6 +423,10 @@ mod host {
     /// How long a new pad has to start sending standard reports.
     const START: Duration = Duration::from_secs(3);
     const WRITE_MS: u32 = 100;
+    /// A calibration read with no answer is sent again after this long
+    /// (a Bluetooth link can lose one), up to `ATTEMPTS` times in all.
+    const RETRY: Duration = Duration::from_millis(250);
+    const ATTEMPTS: u32 = 5;
 
     struct Pad {
         id: u64,
@@ -604,6 +608,10 @@ mod host {
         let mut standard = false;
         let mut asked: Option<Instant> = None;
         let mut stored = Stored::default();
+        // The calibration reads not answered yet, when they were last sent
+        // and how often; `counter` numbers the sub-commands after `start`'s.
+        let mut pending: Vec<(u32, u8)> = Vec::new();
+        let (mut sent, mut attempts, mut counter) = (None::<Instant>, 0, 1u8);
         let mut calibration = Calibration::default();
         let zone = deadzone();
         let why = 'pad: loop {
@@ -658,32 +666,38 @@ mod host {
                 break 'pad "read nothing";
             }
             let report = &buffer[..got as usize];
-            if let Some((address, data)) = parse_spi_reply(report)
-                && stored.apply(address, data)
-            {
-                calibration = stored.calibration();
-                let [left, right] = stored.sources();
-                tracing::info!(
-                    id,
-                    left,
-                    right,
-                    ?calibration,
-                    "Switch pad stick calibration"
-                );
+            if let Some((address, data)) = parse_spi_reply(report) {
+                pending.retain(|&(asked, _)| asked != address);
+                if stored.apply(address, data) {
+                    calibration = stored.calibration();
+                    let [left, right] = stored.sources();
+                    tracing::info!(
+                        id,
+                        left,
+                        right,
+                        ?calibration,
+                        "Switch pad stick calibration"
+                    );
+                }
             }
             if let Some(state) = parse_with(report, &calibration, zone) {
                 if !standard && read_calibration() {
-                    // Standard reports flow: ask for the stored calibration once.
-                    for (i, &(address, length)) in CALIBRATION_READS.iter().enumerate() {
-                        write(
-                            handle,
-                            wrote,
-                            &spi_read(2 + i as u8, address, length, output),
-                        );
-                    }
+                    // Standard reports flow: ask for the stored calibration.
+                    pending = CALIBRATION_READS.to_vec();
                 }
                 standard = true;
                 set(Some(state));
+            }
+            if !pending.is_empty()
+                && attempts < ATTEMPTS
+                && sent.is_none_or(|at| at.elapsed() >= RETRY)
+            {
+                for &(address, length) in &pending {
+                    counter = (counter + 1) & 0x0F;
+                    write(handle, wrote, &spi_read(counter, address, length, output));
+                }
+                sent = Some(Instant::now());
+                attempts += 1;
             }
         };
         tracing::info!(why, "Switch pad disconnected");
@@ -1036,9 +1050,42 @@ mod tests {
         let mut lo = [f32::MAX; 6];
         let mut hi = [f32::MIN; 6];
         let (mut buttons, mut samples, mut gone) = (0u32, 0u32, 0u32);
+        // Each press is echoed as it happens, so the tester sees it register.
+        let echo = [
+            (A, "A"),
+            (B, "B"),
+            (X, "X"),
+            (Y, "Y"),
+            (UP, "D-pad up"),
+            (DOWN, "D-pad down"),
+            (LEFT, "D-pad left"),
+            (RIGHT, "D-pad right"),
+            (LEFT_SHOULDER, "L"),
+            (RIGHT_SHOULDER, "R"),
+            (MENU, "+"),
+            (VIEW, "-"),
+            (LEFT_STICK, "left stick click"),
+            (RIGHT_STICK, "right stick click"),
+        ];
+        let (mut held, mut zl, mut zr) = (0u32, false, false);
         while Instant::now() < end {
             match pads().first() {
                 Some((_, s)) => {
+                    for (bit, name) in echo {
+                        if s.buttons & bit != 0 && held & bit == 0 {
+                            eprintln!("PRESSED {name}");
+                        }
+                    }
+                    held = s.buttons;
+                    for (down, value, name) in [
+                        (&mut zl, s.left_trigger, "ZL"),
+                        (&mut zr, s.right_trigger, "ZR"),
+                    ] {
+                        if value > 0.5 && !*down {
+                            eprintln!("PRESSED {name}");
+                        }
+                        *down = value > 0.5;
+                    }
                     let v = [
                         s.left_x,
                         s.left_y,
