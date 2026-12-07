@@ -28,7 +28,9 @@
 //! into held input and lost, and how long that takes depends on the
 //! caches. An `i` step counts from the end of that hold, so a script that
 //! starts with `i5s press A` presses A five seconds after the menu takes
-//! input, with warm caches or cold.
+//! input, with warm caches or cold. The hold begins at the title's first
+//! creation of a pipeline, so every run has one; the log says how many
+//! steps wait for it, and when it ends.
 
 use std::fmt;
 use std::time::{Duration, Instant};
@@ -248,6 +250,8 @@ struct Scripted {
     releases: Vec<(Instant, u32)>,
     sticks: [Option<(f32, f32)>; 2],
     triggers: [Option<f32>; 2],
+    /// Whether the end of the hold has been logged for the `i` steps.
+    input_told: bool,
 }
 
 impl Scripted {
@@ -270,6 +274,22 @@ impl Scripted {
         let frame = larp_gpu::frame::current();
         let given =
             larp_gpu::pipeline::input_given_at().map(|at| now.saturating_duration_since(at));
+        if given.is_some() && !self.input_told {
+            self.input_told = true;
+            let waiting = self
+                .pending
+                .iter()
+                .filter(|s| matches!(s.when, When::Input(_)))
+                .count();
+            if waiting > 0 {
+                tracing::info!(
+                    waiting,
+                    frame,
+                    process_age_s = format_args!("{:.1}", elapsed.as_secs_f64()),
+                    "input script: the title has its input, `i` steps count from now"
+                );
+            }
+        }
         let due = |s: &Step| is_due(s.when, elapsed, frame, given);
         let (due, left): (Vec<Step>, Vec<Step>) =
             std::mem::take(&mut self.pending).into_iter().partition(due);
@@ -402,6 +422,7 @@ pub(super) fn wrap(host: Box<dyn Source>) -> Box<dyn Source> {
             tracing::info!(
                 path = %path.display(),
                 steps = steps.len(),
+                after_input = steps.iter().filter(|s| matches!(s.when, When::Input(_))).count(),
                 process_age_s = format_args!("{:.1}", started.elapsed().as_secs_f64()),
                 "input script: played on pad slot 0, which is connected from now on"
             );
@@ -413,6 +434,7 @@ pub(super) fn wrap(host: Box<dyn Source>) -> Box<dyn Source> {
                 releases: Vec::new(),
                 sticks: [None; 2],
                 triggers: [None; 2],
+                input_told: false,
             })
         }
         Err((line, e)) => {
@@ -449,6 +471,7 @@ mod tests {
             releases: Vec::new(),
             sticks: [None; 2],
             triggers: [None; 2],
+            input_told: false,
         }
     }
 
