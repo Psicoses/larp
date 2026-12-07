@@ -19,7 +19,8 @@ Windows only. Nothing from the title is in this folder: you supply the game, a s
 - Windows PowerShell 5.1 (`powershell.exe`, part of Windows). The scripts read the window's pixels with
   `System.Drawing`, which PowerShell 7 does not load by default.
 - [PresentMon](https://github.com/GameTechDev/PresentMon) (`winget install Intel.PresentMon.Console`, or pass
-  `-PresentMon <path>`). PresentMon needs ETW access: run it from an elevated shell or add your user to the
+  `-PresentMon <path>`). Tested with PresentMon 2.6.1; the 1.x build that ships with NVIDIA FrameView does not take
+  the 2.x arguments, so make sure it is not the first `presentmon` on `PATH`. PresentMon needs ETW access: run it from an elevated shell or add your user to the
   **Performance Log Users** group. Without that it fails with "failed to start trace session: access denied".
 - `nvidia-smi` on the path for the whole card's VRAM (installed with the NVIDIA driver). Without it that column
   is empty; the title's own VRAM comes from Windows' `GPU Process Memory` counter on any GPU.
