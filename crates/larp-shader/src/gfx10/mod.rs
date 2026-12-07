@@ -377,25 +377,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn decode_fills_reachable_holes_and_ignores_a_trailing_payload() {
-        // Jump ahead, then branch back into a gap. The back edge to the first
-        // instruction must terminate, and the unreachable middle stays absent.
-        let mut words = vec![0u32; 4099];
-        words[0] = 0xbf82_0fff; // s_branch to word 4096
-        words[2] = 0xbf82_fffd; // s_branch to word 0
-        words[4096] = 0xbf84_f001; // s_cbranch_scc0 to word 2
-        words[4097] = 0xbf81_0000; // s_endpgm
-        let mut code: Vec<_> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-        let decoded = decode(&code).unwrap();
-        assert_eq!(
-            decoded.iter().map(|inst| inst.offset).collect::<Vec<_>>(),
-            [0, 8, 16384, 16388]
-        );
-        code.resize(code.len() + 32 * 1024, 0xff);
-        assert_eq!(decode(&code).unwrap(), decoded);
-    }
-
-    #[test]
     fn opcode_lut_matches_binary_search_for_all_encodings() {
         use opcodes as t;
         let check = |enc: Encoding, table: &[(u16, &'static str)], max_op: u16| {
@@ -489,6 +470,25 @@ mod tests {
         assert_eq!(list[0].name(), Some("s_cbranch_scc1"));
         assert_eq!(list[2].name(), Some("s_endpgm"));
         assert_eq!(list[4].name(), Some("s_endpgm"));
+    }
+
+    #[test]
+    fn decode_fills_reachable_holes_and_ignores_a_trailing_payload() {
+        // Jump ahead, then branch back into a gap. The back edge to the first
+        // instruction must terminate, and the unreachable middle stays absent.
+        let mut words = vec![0u32; 4099];
+        words[0] = 0xbf82_0fff; // s_branch to word 4096
+        words[2] = 0xbf82_fffd; // s_branch to word 0
+        words[4096] = 0xbf84_f001; // s_cbranch_scc0 to word 2
+        words[4097] = 0xbf81_0000; // s_endpgm
+        let mut code: Vec<_> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let decoded = decode(&code).unwrap();
+        assert_eq!(
+            decoded.iter().map(|inst| inst.offset).collect::<Vec<_>>(),
+            [0, 8, 16384, 16388]
+        );
+        code.resize(code.len() + 32 * 1024, 0xff);
+        assert_eq!(decode(&code).unwrap(), decoded);
     }
 
     #[test]
