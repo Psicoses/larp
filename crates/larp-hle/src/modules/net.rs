@@ -262,7 +262,7 @@ pub extern "system" fn WSAConnectByNameA(
     reserved: *mut c_void,
 ) -> i32 {
     if !reachable_name(narrow(node)) {
-        return 0;
+        return SOCKET_ERROR;
     }
     host!("ws2_32.dll", "WSAConnectByNameA": extern "system" fn(Socket, *const c_char, *const c_char, *mut u32, *mut c_void, *mut u32, *mut c_void, *const c_void, *mut c_void) -> i32)(
         s, node, service, local_len, local, remote_len, remote, timeout, reserved,
@@ -281,7 +281,7 @@ pub extern "system" fn WSAConnectByNameW(
     reserved: *mut c_void,
 ) -> i32 {
     if !reachable_name(wide(node)) {
-        return 0;
+        return SOCKET_ERROR;
     }
     host!("ws2_32.dll", "WSAConnectByNameW": extern "system" fn(Socket, *const u16, *const u16, *mut u32, *mut c_void, *mut u32, *mut c_void, *const c_void, *mut c_void) -> i32)(
         s, node, service, local_len, local, remote_len, remote, timeout, reserved,
@@ -875,5 +875,59 @@ pub(crate) fn module() -> HleModule {
             ordinal("#102", WSAAsyncGetHostByAddr as *const () as usize),
             ordinal("#103", WSAAsyncGetHostByName as *const () as usize),
         ],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A blocked `WSAConnectByNameA`/`W` must fail with `SOCKET_ERROR`, as
+    /// documented and as every sibling connect wrapper does, not with 0
+    /// (which reads as success to the caller).
+    #[test]
+    fn connect_by_name_blocked_returns_socket_error() {
+        let node = b"example.invalid\0";
+        assert_eq!(
+            WSAConnectByNameA(
+                INVALID_SOCKET,
+                node.as_ptr().cast(),
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null_mut()
+            ),
+            SOCKET_ERROR
+        );
+        let node: Vec<u16> = "example.invalid\0".encode_utf16().collect();
+        assert_eq!(
+            WSAConnectByNameW(
+                INVALID_SOCKET,
+                node.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null_mut()
+            ),
+            SOCKET_ERROR
+        );
+    }
+
+    /// The fix changes only the blocked branch's return value: the allow
+    /// decision itself is untouched (loopback names and a missing name stay
+    /// on the host path, a non-loopback name is blocked).
+    #[test]
+    fn reachable_name_allows_loopback_and_blocks_others() {
+        assert!(reachable_name(Some("127.0.0.1".into())));
+        assert!(reachable_name(Some("localhost".into())));
+        assert!(reachable_name(None));
+        assert!(!reachable_name(Some("example.invalid".into())));
+        assert!(!reachable_name(Some("8.8.8.8".into())));
     }
 }
