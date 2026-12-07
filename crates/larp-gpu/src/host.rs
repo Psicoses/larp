@@ -6907,6 +6907,7 @@ impl Host {
                 tier = caps.tier,
                 tile_size = caps.tile_size,
                 additional_rates = caps.additional_rates,
+                sum_combiner = caps.sum_combiner,
                 "host device: variable rate shading"
             );
             caps

@@ -62,7 +62,8 @@ pub(crate) const SHADING_RATE_2X4: u32 = 0x6;
 pub(crate) const SHADING_RATE_4X2: u32 = 0x9;
 pub(crate) const SHADING_RATE_4X4: u32 = 0xA;
 
-/// Host device VRS capabilities queried from `D3D12_FEATURE_DATA_D3D12_OPTIONS6`.
+/// Host device VRS capabilities queried from `D3D12_FEATURE_DATA_D3D12_OPTIONS6`
+/// and `D3D12_FEATURE_DATA_D3D12_OPTIONS10`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct VrsCaps {
     /// `D3D12_VARIABLE_SHADING_RATE_TIER` raw value (0 = unsupported, 1 = Tier 1, 2 = Tier 2).
@@ -71,10 +72,13 @@ pub(crate) struct VrsCaps {
     pub(crate) tile_size: u32,
     /// `AdditionalShadingRatesSupported` (enables 2x4, 4x2, 4x4).
     pub(crate) additional_rates: bool,
+    /// `VariableRateShadingSumCombinerSupported` (`D3D12_OPTIONS10`): whether
+    /// `D3D12_SHADING_RATE_COMBINER_SUM` may be passed.
+    pub(crate) sum_combiner: bool,
 }
 
 impl VrsCaps {
-    /// Queries `D3D12_FEATURE_DATA_D3D12_OPTIONS6` from the host device.
+    /// Queries `D3D12_FEATURE_DATA_D3D12_OPTIONS6` and `OPTIONS10` from the host device.
     pub(crate) fn query(device: &ID3D12Device) -> Self {
         let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS6::default();
         // SAFETY: `options` is a valid out-struct matching `D3D12_FEATURE_D3D12_OPTIONS6`.
@@ -90,10 +94,23 @@ impl VrsCaps {
         if !ok {
             return Self::default();
         }
+        let mut options10 = D3D12_FEATURE_DATA_D3D12_OPTIONS10::default();
+        // SAFETY: `options10` is a valid out-struct matching `D3D12_FEATURE_D3D12_OPTIONS10`;
+        // a runtime that does not know it leaves it false.
+        let sum_combiner = unsafe {
+            device
+                .CheckFeatureSupport(
+                    D3D12_FEATURE_D3D12_OPTIONS10,
+                    (&raw mut options10).cast(),
+                    size_of_val(&options10) as u32,
+                )
+                .is_ok()
+        } && options10.VariableRateShadingSumCombinerSupported.as_bool();
         Self {
             tier: options.VariableShadingRateTier.0 as u32,
             tile_size: options.ShadingRateImageTileSize,
             additional_rates: options.AdditionalShadingRatesSupported.as_bool(),
+            sum_combiner,
         }
     }
 
@@ -138,14 +155,17 @@ pub(crate) const fn decode_shading_rate(raw: u32, additional_rates: bool) -> D3D
 }
 
 /// Decodes a single `D3D12_SHADING_RATE_COMBINER` enum value, defaulting unknown
-/// values safely to `D3D12_SHADING_RATE_COMBINER_PASSTHROUGH`.
-pub(crate) const fn decode_combiner(raw: u32) -> D3D12_SHADING_RATE_COMBINER {
+/// values safely to `D3D12_SHADING_RATE_COMBINER_PASSTHROUGH`. `SUM` on a host
+/// without `VariableRateShadingSumCombinerSupported` becomes `MAX`: the coarser
+/// of the two rates, never coarser than the sum the title asked for.
+pub(crate) const fn decode_combiner(raw: u32, sum_supported: bool) -> D3D12_SHADING_RATE_COMBINER {
     match raw {
         0 => D3D12_SHADING_RATE_COMBINER_PASSTHROUGH,
         1 => D3D12_SHADING_RATE_COMBINER_OVERRIDE,
         2 => D3D12_SHADING_RATE_COMBINER_MIN,
         3 => D3D12_SHADING_RATE_COMBINER_MAX,
-        4 => D3D12_SHADING_RATE_COMBINER_SUM,
+        4 if sum_supported => D3D12_SHADING_RATE_COMBINER_SUM,
+        4 => D3D12_SHADING_RATE_COMBINER_MAX,
         _ => D3D12_SHADING_RATE_COMBINER_PASSTHROUGH,
     }
 }
@@ -160,7 +180,12 @@ pub(crate) fn decode_combiners(
     if !caps.tier2() {
         return None;
     }
-    raw.map(|[c0, c1]| [decode_combiner(c0), decode_combiner(c1)])
+    raw.map(|[c0, c1]| {
+        [
+            decode_combiner(c0, caps.sum_combiner),
+            decode_combiner(c1, caps.sum_combiner),
+        ]
+    })
 }
 
 /// Validates that a host texture satisfies the D3D12 Tier 2 screen-space shading-rate
@@ -1369,11 +1394,13 @@ mod tests {
             tier: 2,
             tile_size: 16,
             additional_rates: true,
+            sum_combiner: true,
         };
         let tier1 = VrsCaps {
             tier: 1,
             tile_size: 0,
             additional_rates: false,
+            sum_combiner: false,
         };
         assert!(tier2.tier2());
         assert!(!tier1.tier2());
@@ -1403,6 +1430,32 @@ mod tests {
         // Null combiners stay None; Tier 1 always drops combiners.
         assert_eq!(decode_combiners(None, tier2), None);
         assert_eq!(decode_combiners(Some([1, 3]), tier1), None);
+    }
+
+    #[test]
+    fn sum_combiner_falls_back_to_max_without_support() {
+        let no_sum = VrsCaps {
+            tier: 2,
+            tile_size: 16,
+            additional_rates: true,
+            sum_combiner: false,
+        };
+        assert_eq!(
+            decode_combiners(Some([4, 4]), no_sum),
+            Some([
+                D3D12_SHADING_RATE_COMBINER_MAX,
+                D3D12_SHADING_RATE_COMBINER_MAX
+            ])
+        );
+        assert_eq!(
+            decode_combiners(Some([1, 2]), no_sum),
+            Some([
+                D3D12_SHADING_RATE_COMBINER_OVERRIDE,
+                D3D12_SHADING_RATE_COMBINER_MIN
+            ])
+        );
+        assert_eq!(decode_combiner(4, true), D3D12_SHADING_RATE_COMBINER_SUM);
+        assert_eq!(decode_combiner(4, false), D3D12_SHADING_RATE_COMBINER_MAX);
     }
 
     #[test]
