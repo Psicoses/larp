@@ -6,6 +6,12 @@
 // cannot separate. The same card answers SM 6.5 and "OPTIONS12 query failed" against the inbox
 // runtime, and SM 6.8 with enhanced barriers once the Agility package is beside the exe.
 //
+// The adapter is chosen the way `create_host_device()` in `crates/larp-gpu/src/host.rs` chooses it:
+// `IDXGIFactory6::EnumAdapterByGpuPreference(..., DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE)`, software
+// adapters skipped, first candidate that creates a device with enhanced barriers. Adapter 0 is not
+// that adapter on a hybrid machine, and reporting the iGPU while the title runs on the dGPU would
+// point triage at the wrong device. The selected adapter's LUID is printed for that reason.
+//
 // Build: cl /nologo /EHsc /std:c++17 /O2 probe.cpp /link d3d12.lib dxgi.lib
 //
 // Run:   probe.exe            inbox d3d12.dll (what a run without Agility sees)
@@ -43,6 +49,29 @@ static const char* sm_name(UINT v) {
     }
 }
 
+// Mirrors `enhanced_barriers()`: what makes an adapter a candidate rather than just present.
+static bool has_enhanced_barriers(ID3D12Device* device) {
+    D3D12_FEATURE_DATA_D3D12_OPTIONS12 o = {};
+    if (FAILED(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS12, &o, sizeof(o)))) return false;
+    return o.EnhancedBarriersSupported;
+}
+
+// `create` is the dynamically loaded pointer, not the d3d12.lib import: a static import loads
+// d3d12.dll during process start-up, before main() has set D3D12SDKVersion, which would decide
+// the runtime before the caller does (and silently turn the `system` mode into the agility one).
+static ID3D12Device* make_device(PFN_D3D12CreateDevice create, IDXGIAdapter1* adapter) {
+    ID3D12Device* device = nullptr;
+    HRESULT hr = create(adapter, D3D_FEATURE_LEVEL_12_1, IID_PPV_ARGS(&device));
+    if (FAILED(hr)) {
+        hr = create(adapter, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device));
+        if (FAILED(hr)) {
+            printf("note = D3D12CreateDevice 0x%08lx\n", hr);
+            return nullptr;
+        }
+    }
+    return device;
+}
+
 int main(int argc, char** argv) {
     if (argc > 1 && _stricmp(argv[1], "ver") == 0) {
         HMODULE core = LoadLibraryW(L".\\D3D12\\D3D12Core.dll");
@@ -66,26 +95,54 @@ int main(int argc, char** argv) {
     if (!create) { printf("ERROR = no D3D12CreateDevice\n"); return 1; }
 
     IDXGIFactory4* factory = nullptr;
-    if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) { printf("ERROR = no DXGI factory\n"); return 1; }
+    HRESULT hr = CreateDXGIFactory1(IID_PPV_ARGS(&factory));
+    if (FAILED(hr)) { printf("ERROR = no DXGI factory\n"); return 1; }
+
+    IDXGIFactory6* factory6 = nullptr;
+    factory->QueryInterface(IID_PPV_ARGS(&factory6));
+
     IDXGIAdapter1* adapter = nullptr;
-    if (FAILED(factory->EnumAdapters1(0, &adapter))) { printf("ERROR = no adapter\n"); return 1; }
+    ID3D12Device* device = nullptr;
+
+    // `create_host_device()` order: high performance, no software adapters, enhanced barriers.
+    if (factory6) {
+        for (UINT idx = 0;; ++idx) {
+            IDXGIAdapter1* candidate = nullptr;
+            if (FAILED(factory6->EnumAdapterByGpuPreference(
+                    idx, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IID_PPV_ARGS(&candidate)))) {
+                break;
+            }
+            DXGI_ADAPTER_DESC1 d = {};
+            candidate->GetDesc1(&d);
+            if (d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) { candidate->Release(); continue; }
+            ID3D12Device* made = make_device(create, candidate);
+            bool barriers = made && has_enhanced_barriers(made);
+            if (made && !barriers) { made->Release(); made = nullptr; }
+            if (made) {
+                adapter = candidate;
+                device = made;
+                printf("selection = high-performance preference, first candidate with enhanced barriers\n");
+                break;
+            }
+            candidate->Release();
+        }
+    }
+
+    if (!device) {
+        if (FAILED(factory->EnumAdapters1(0, &adapter))) { printf("ERROR = no adapter\n"); return 1; }
+        device = make_device(create, adapter);
+        if (!device) { printf("ERROR = no D3D12 device on any adapter\n"); return 1; }
+        printf("selection = default adapter 0 (no high-performance candidate with enhanced barriers)\n");
+    }
 
     DXGI_ADAPTER_DESC1 ad = {};
     adapter->GetDesc1(&ad);
     printf("adapter = %ls\n", ad.Description);
+    printf("adapter_luid = 0x%08x%08x\n", ad.AdapterLuid.HighPart, ad.AdapterLuid.LowPart);
     printf("vendor_id = 0x%04x\n", ad.VendorId);
     printf("device_id = 0x%04x\n", ad.DeviceId);
     printf("dedicated_vram_mb = %llu\n", (unsigned long long)(ad.DedicatedVideoMemory >> 20));
-
-    ID3D12Device* device = nullptr;
-    HRESULT hr = create(adapter, D3D_FEATURE_LEVEL_12_1, IID_PPV_ARGS(&device));
-    if (FAILED(hr)) {
-        hr = create(adapter, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device));
-        if (FAILED(hr)) { printf("ERROR = D3D12CreateDevice 0x%08lx\n", hr); return 1; }
-        printf("device_feature_level = 11_0\n");
-    } else {
-        printf("device_feature_level = 12_1\n");
-    }
+    printf("software_adapter = %d\n", (ad.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) ? 1 : 0);
 
     auto ask = [&](D3D12_FEATURE f, void* p, UINT n) { return device->CheckFeatureSupport(f, p, n); };
 
@@ -102,7 +159,7 @@ int main(int argc, char** argv) {
     }
     printf("HighestShaderModel = 0x%02x (%s)\n", best, sm_name(best));
 
-    // Hard requirements, in the order `crates/larp-gpu/src/host.rs` checks them.
+    // Hard requirements, in the order `host.rs` checks them.
     D3D12_FEATURE_DATA_D3D12_OPTIONS3 o3 = {};
     if (SUCCEEDED(ask(D3D12_FEATURE_D3D12_OPTIONS3, &o3, sizeof(o3)))) {
         printf("BarycentricsSupported = %d\n", (int)o3.BarycentricsSupported);
