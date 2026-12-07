@@ -9,15 +9,24 @@
 //! worth the run: here it is dropped.
 //!
 //! The crates that run beside the title define `println!` and `eprintln!`
-//! of their own over [`stdout`] and [`stderr`], so every line they say
-//! goes through here.
+//! of their own over [`stdout`] and [`stderr`] (and `eprint!` over
+//! [`stderr_text`], where the crash report uses it), so every line they
+//! say goes through here. Two crates that do not depend on this one
+//! (`larp-shader`, `larp-tracy`) define the same over `writeln!` directly.
 
 use std::fmt::Arguments;
 use std::io::Write;
 
-/// `line` and a line end to `to`, in one write; a failure is dropped.
+/// `line` and a line end to `to`; a failure is dropped. Formatted
+/// straight into `to`, with no text made first, as `println!` does: the
+/// callers hold the stream's lock, so two threads' lines do not mix.
 pub fn line(to: &mut impl Write, line: Arguments<'_>) {
-    let _ = to.write_all(format!("{line}\n").as_bytes());
+    let _ = to.write_fmt(format_args!("{line}\n"));
+}
+
+/// `text` to `to`, with no line end; a failure is dropped.
+pub fn text(to: &mut impl Write, text: Arguments<'_>) {
+    let _ = to.write_fmt(text);
 }
 
 /// A line to the standard output, as `println!` writes it, without its
@@ -32,9 +41,15 @@ pub fn stderr(line_: Arguments<'_>) {
     line(&mut std::io::stderr().lock(), line_);
 }
 
+/// Text to the standard error, as `eprint!` writes it, without its panic
+/// when the write fails.
+pub fn stderr_text(text_: Arguments<'_>) {
+    text(&mut std::io::stderr().lock(), text_);
+}
+
 #[cfg(test)]
 mod tests {
-    use super::line;
+    use super::{line, text};
     use std::io::{Error, ErrorKind, Write};
 
     /// A pipe whose reader is gone, or a file on a full disk.
@@ -55,25 +70,16 @@ mod tests {
     fn a_line_that_cannot_be_written_is_dropped() {
         assert!(std::panic::catch_unwind(|| writeln!(Closed, "settings menu: {}", 1).unwrap()).is_err());
         line(&mut Closed, format_args!("settings menu: {}", 1));
+        text(&mut Closed, format_args!("larp: unhandled exception {:#x}", 0xc000_0005u32));
     }
 
-    /// A line goes out whole, with its line end, in one write: lines of
-    /// two threads do not mix.
+    /// A line goes out whole with its line end; text as it is.
     #[test]
-    fn a_line_is_one_write_with_its_line_end() {
-        struct Writes(Vec<Vec<u8>>);
-        impl Write for Writes {
-            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-                self.0.push(bytes.to_vec());
-                Ok(bytes.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-        let mut to = Writes(Vec::new());
+    fn a_line_has_its_line_end_and_text_has_none() {
+        let mut to = Vec::new();
         line(&mut to, format_args!("console        {}", "Series S"));
         line(&mut to, format_args!(""));
-        assert_eq!(to.0, [b"console        Series S\n".to_vec(), b"\n".to_vec()]);
+        text(&mut to, format_args!("  #{:<2} {}", 0, "larp.exe+0x10"));
+        assert_eq!(String::from_utf8(to).unwrap(), "console        Series S\n\n  #0  larp.exe+0x10");
     }
 }
