@@ -27,6 +27,7 @@ only reads). `<game>` is the folder of your installed copy:
 - `ui.xml` must have the root `rage__fwuiInputContextCollection`. Its `ActionContext` values are
   names, stored as text in the title's UI data.
 - The entry file names carry hashes. In another build, look for the entry by its root instead.
+- `context_tables.py` checks both roots and refuses a file with another root (exit 2).
 
 The action-name check reads the executable itself.
 

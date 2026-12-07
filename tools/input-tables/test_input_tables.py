@@ -124,6 +124,15 @@ class ContextTables(unittest.TestCase):
         (self.d / "ctx.xml").write_text("<other/>", encoding="utf-8")
         self.assertEqual(self.run_tool()[0], 2)
 
+    def test_a_ui_file_with_another_root_is_refused(self):
+        # Same Resources and items as the collection, under another root: not the UI's
+        # input-context collection, so nothing is written.
+        other = UI_XML.replace("rage__fwuiInputContextCollection", "rage__SomeOtherCollection")
+        (self.d / "ui.xml").write_text(other, encoding="utf-8")
+        status, _ = self.run_tool()
+        self.assertEqual(status, 2)
+        self.assertFalse((self.d / "out" / "keymap_ui_menu_contexts.tsv").exists())
+
 
 # The layout of build 1.0.2.1, used by the made-up images below at the same addresses.
 LAYOUT = action_names_check.KNOWN_BUILDS[

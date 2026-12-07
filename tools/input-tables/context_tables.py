@@ -58,6 +58,7 @@ UI_KEEP_MOUSE = (
     "CellPhoneHomeUI",
 )
 UI_MENU_TYPE = "uiSimpleMenuInputContext"
+UI_ROOT = "rage__fwuiInputContextCollection"  # the UI input-context collection
 
 HEADER_FILTERED = (
     "# Input contexts: hash, name (empty if unknown), game group hash, group name (unused), own actions\n"
@@ -192,9 +193,11 @@ def contexts_table(contexts: list[dict], names: dict[int, str], keep: set[int] |
 
 def ui_menus_table(path: Path) -> str:
     root = ET.parse(path).getroot()
+    if root.tag != UI_ROOT:
+        raise BadInput(f"{path}: root is {root.tag}, expected {UI_ROOT} (the UI input-context collection)")
     resources = root.find("Resources")
     if resources is None:
-        raise BadInput(f"{path}: no Resources (expected the UI input-context collection)")
+        raise BadInput(f"{path}: no Resources in the UI input-context collection")
     order: list[str] = []
     kinds: dict[str, set[str]] = {}
     for item in resources:
