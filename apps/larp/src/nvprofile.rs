@@ -363,6 +363,33 @@ pub fn query_heap_mb(exe: &str) -> Option<Option<u32>> {
     Some(bytes.map(|b| b >> 20))
 }
 
+/// A launcher must not apply a setting to the regular Larp profile when
+/// starting a renamed build, or write into a user's custom profile.
+pub fn install_for_current_exe(mb: u32) -> Result<()> {
+    anyhow::ensure!(SIZES_MB.contains(&mb), "--mb {mb}: use 1024 or 2048");
+    let path = std::env::current_exe()?;
+    let exe = path.file_name().and_then(|name| name.to_str()).context("cannot determine the executable name")?;
+    let bytes = bytes_of(mb);
+    let name = format!("Larp shader heap ({exe})");
+    let drs = Drs::open()?;
+    let profile = match drs.profile_of(exe)? {
+        Some((profile, existing)) => {
+            if drs.heap(profile)? == Some(bytes) {
+                return Ok(());
+            }
+            anyhow::ensure!(existing == name, "{exe} belongs to \"{existing}\". Change its shader heap in that profile.");
+            profile
+        }
+        None => {
+            let profile = drs.create_profile(&name)?;
+            drs.add_app(profile, exe)?;
+            profile
+        }
+    };
+    drs.set_heap(profile, bytes)?;
+    drs.save()
+}
+
 pub fn install(mb: u32, exes: &[String]) -> Result<()> {
     if !SIZES_MB.contains(&mb) {
         bail!("--mb {mb}: use 1024 or 2048");
