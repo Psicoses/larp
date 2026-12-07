@@ -324,6 +324,9 @@ impl Drop for Drs {
 /// that is not a whole MiB shows the closest MiB instead of a truncated one.
 fn heap_mib(bytes: u32) -> u32 {
     // u32 bytes + half a MiB cannot overflow u64; the result fits u32.
+    // Nearest-rounding can move a non-MiB-granular size across a whole MiB
+    // (1023.5 -> 1024); driver DRS sizes are MiB-granular in practice, so
+    // this is informational only.
     (((bytes as u64) + (1 << 19)) >> 20) as u32
 }
 
@@ -333,7 +336,14 @@ fn describe(value: Option<u32>) -> String {
             format!("{} MiB (0x{bytes:08X})", bytes >> 20)
         }
         Some(bytes) => {
-            format!("{} MiB (0x{bytes:08X})", bytes as f64 / (1u64 << 20) as f64)
+            // 2 decimals, trailing zeros trimmed: a driver value one byte off
+            // a round MiB shows "1.75", not 17 digits of f64 noise.
+            let mib = bytes as f64 / (1u64 << 20) as f64;
+            let text = format!("{mib:.2}")
+                .trim_end_matches('0')
+                .trim_end_matches('.')
+                .to_owned();
+            format!("{text} MiB (0x{bytes:08X})")
         }
         None => "not set (the driver's 512 MiB)".to_owned(),
     }
@@ -441,6 +451,8 @@ mod tests {
         // 1_835_008 = 0x1C0000 = 1.75 MiB exactly. Pre-fix this truncated to
         // "1 MiB (0x001C0000)"; the driver's real size must not be understated.
         assert_eq!(describe(Some(1_835_008)), "1.75 MiB (0x001C0000)");
+        // One byte off: capped at 2 decimals, not 17 digits of f64 noise.
+        assert_eq!(describe(Some(1_835_009)), "1.75 MiB (0x001C0001)");
         // The F9 menu value rounds to nearest MiB, not truncates.
         assert_eq!(heap_mib(1_835_008), 2);
         assert_eq!(heap_mib(1024 << 20), 1024);
