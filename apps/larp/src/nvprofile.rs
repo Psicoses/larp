@@ -320,9 +320,21 @@ impl Drop for Drs {
     }
 }
 
+/// Bytes to MiB, rounded to nearest, so a heap the driver reports at a size
+/// that is not a whole MiB shows the closest MiB instead of a truncated one.
+fn heap_mib(bytes: u32) -> u32 {
+    // u32 bytes + half a MiB cannot overflow u64; the result fits u32.
+    (((bytes as u64) + (1 << 19)) >> 20) as u32
+}
+
 fn describe(value: Option<u32>) -> String {
     match value {
-        Some(bytes) => format!("{} MiB (0x{bytes:08X})", bytes >> 20),
+        Some(bytes) if bytes % (1 << 20) == 0 => {
+            format!("{} MiB (0x{bytes:08X})", bytes >> 20)
+        }
+        Some(bytes) => {
+            format!("{} MiB (0x{bytes:08X})", bytes as f64 / (1u64 << 20) as f64)
+        }
         None => "not set (the driver's 512 MiB)".to_owned(),
     }
 }
@@ -352,7 +364,7 @@ pub fn query_heap_mb(exe: &str) -> Option<Option<u32>> {
         Some((handle, _)) => drs.heap(handle).ok()?,
         None => None,
     };
-    Some(bytes.map(|b| b >> 20))
+    Some(bytes.map(heap_mib))
 }
 
 pub fn install(mb: u32, exes: &[String]) -> Result<()> {
@@ -414,5 +426,24 @@ mod tests {
         assert!(refused.starts_with("NvAPI_DRS_SetSetting"), "{refused}");
         let other = write_failed("NvAPI_DRS_SetSetting", SETTING_NOT_FOUND).to_string();
         assert_eq!(other, "NvAPI_DRS_SetSetting failed (-160)");
+    }
+
+    #[test]
+    fn describe_keeps_whole_mib_reports_byte_identical() {
+        // The only values `larp nv-profile` itself writes (SIZES_MB).
+        assert_eq!(describe(Some(1024 << 20)), "1024 MiB (0x40000000)");
+        assert_eq!(describe(Some(2048 << 20)), "2048 MiB (0x80000000)");
+        assert_eq!(describe(None), "not set (the driver's 512 MiB)");
+    }
+
+    #[test]
+    fn describe_shows_a_fractional_heap_exactly() {
+        // 1_835_008 = 0x1C0000 = 1.75 MiB exactly. Pre-fix this truncated to
+        // "1 MiB (0x001C0000)"; the driver's real size must not be understated.
+        assert_eq!(describe(Some(1_835_008)), "1.75 MiB (0x001C0000)");
+        // The F9 menu value rounds to nearest MiB, not truncates.
+        assert_eq!(heap_mib(1_835_008), 2);
+        assert_eq!(heap_mib(1024 << 20), 1024);
+        assert_eq!(heap_mib(2048 << 20), 2048);
     }
 }
