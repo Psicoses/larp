@@ -9,15 +9,14 @@ Do not promote the reader to a release as supported for a pad that has no valida
 | Pad | Connection | Buttons | Sticks and calibration | Status | Tester, larp build |
 |---|---|---|---|---|---|
 | GameSir Nova (Switch mode) | USB | | | not validated | |
-| GameSir Nova (Switch mode) | Bluetooth | | | not validated | |
+| GameSir Nova (Switch mode) | Bluetooth | not exercised yet | factory calibration read; rest drift under 0.01; travel not exercised | partial | 2026-12-07, Windows 11, `live_switch_pad` |
 | Nintendo Switch Pro Controller | USB | | | not validated | |
 | Nintendo Switch Pro Controller | Bluetooth | | | not validated | |
 
 ## Results so far
 
-**Third-party pad in Switch mode, reporting as "Pro Controller" (`057e:2009`), Bluetooth,
-Windows 11, 2026-12-07.** It is not Nintendo's controller, so it does not fill a Pro Controller row;
-its make and model are not recorded. Read with the `live_switch_pad` test:
+**GameSir Nova in Switch mode (reports as "Pro Controller", `057e:2009`), Bluetooth, Windows 11,
+2026-12-07.** Read with the `live_switch_pad` test:
 
 - Connected and sent standard reports.
 - Answered the calibration read: both sticks `factory` (centre 2048, travel 1792 each side on every
