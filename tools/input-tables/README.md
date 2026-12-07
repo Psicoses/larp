@@ -104,13 +104,35 @@ The executable stores no action names, only two hashes per action. Its action en
 (RVA `0x6191240`) holds the hash with case ignored.
 
 A name passes when both hashes match at the same index. That is two 32-bit hashes, so a chance
-match is about one in 2^64. The RVAs are build 1.0.2.1's; another build moves them, and the tool
-says so.
+match is about one in 2^64.
+
+The table addresses belong to one build, so the tool checks the executable's identity before it
+reads anything:
+
+- **Build 1.0.2.1** is recognised by the SHA-256 of the whole executable:
+  `e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993`. This is the executable
+  whose BLAKE3 starts with `b99f876b74d4a77f`, the build check of `vehicle.rs`. The tool computes
+  SHA-256 because the standard library has no BLAKE3.
+- **Any other executable** is refused, unless you give that build's addresses:
+
+      python tools/input-tables/action_names_check.py --exe <executable> --source crates/larp-hle/src/actionnames.rs \
+          --build-rvas 0x618E9F0,0x6191240,858
+
+- **`--expect-sha256 <hex>`** also refuses an executable whose SHA-256 differs. Use it to pin a
+  build in a script.
+- **The enum is checked as well.** Its 12-byte entries must carry their own index, so wrong
+  addresses fail rather than read garbage.
+
+| Exit code | Meaning |
+|---|---|
+| 0 | every name passes |
+| 1 | a name fails |
+| 2 | bad input, or an unknown build |
 
 ## Re-verifying on a new build
 
 1. Extract the two entries as in step 1.
 2. Run `context_tables.py ... --check`. Identical means the tables still hold for that build. A
    difference is a new table and a new pull request, with the same tests.
-3. Run `action_names_check.py`; the RVAs come from that build.
+3. Run `action_names_check.py`. On a new build it refuses until you give that build's table addresses with `--build-rvas`; add the build's SHA-256 to `KNOWN_BUILDS` once they are confirmed.
 4. Run `cargo test -p larp-hle`.
