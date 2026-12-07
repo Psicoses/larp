@@ -66,10 +66,11 @@ fn decode_bytes(words: usize, target: u16) -> usize {
 }
 
 #[test]
-fn growing_an_unreachable_suffix_does_not_increase_decode_allocations() {
+fn decode_allocations_stay_bounded_across_suffixes_and_forward_jumps() {
+    const FAR: u16 = 32_000;
     // Both inputs exceed the decoder's initial reservations. A far target also
     // exercises the cost of the skipped words, independently of the suffix.
-    let measurements = [1, 32_000].map(|target| {
+    let measurements = [1, FAR].map(|target| {
         let small = decode_bytes(32_768, target);
         let large = decode_bytes(262_144, target);
         println!("target word {target}: 128 KiB input = {small} B, 1 MiB input = {large} B");
@@ -82,4 +83,10 @@ fn growing_an_unreachable_suffix_does_not_increase_decode_allocations() {
             "allocation grew with the suffix at target {target}"
         );
     }
+
+    // Both programs decode two instructions. Allow up to twice the space for
+    // the far index, but catch a second growth just to insert the target.
+    let [(_, near, _), (_, far, _)] = measurements;
+    let index_bytes = (usize::from(FAR) + 1) * size_of::<u32>();
+    assert!(far <= near + 2 * index_bytes, "far jump requested {far} B vs {near} B");
 }

@@ -84,10 +84,13 @@ pub fn decode(code: &[u8]) -> Result<Vec<Instruction>, ShaderError> {
                     .find_map(|idx| (slot[idx] != u32::MAX).then(|| &list[slot[idx] as usize]))
             })?;
             let index = offset / 4;
-            if index >= slot.len() {
-                slot.resize(index, u32::MAX);
+            if index == slot.len() {
                 slot.push(list.len() as u32);
             } else {
+                if index > slot.len() {
+                    // A jump grows the index through its target in a single reservation.
+                    slot.resize(index + 1, u32::MAX);
+                }
                 slot[index] = list.len() as u32;
             }
             list.push(inst);
