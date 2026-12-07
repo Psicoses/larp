@@ -1001,4 +1001,69 @@ mod tests {
             "sign and direction kept"
         );
     }
+
+    /// Reads a real, connected Switch pad and prints what the reader made of it: the log
+    /// lines (connection, which calibration it used), how far each stick and trigger moved
+    /// and which buttons were seen. 6 s of samples, or `SWITCH_PROBE_SECONDS`.
+    /// `LARP_SWITCH_DEADZONE` applies as in the game. Run it with the pad connected:
+    /// `cargo test -p larp-hle live_switch_pad -- --ignored --nocapture`.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "needs a Switch pad connected; see docs/switch-pad-validation.md"]
+    fn live_switch_pad() {
+        use std::time::{Duration, Instant};
+        let _ = tracing_subscriber::fmt()
+            .with_writer(std::io::stderr)
+            .with_max_level(tracing::Level::INFO)
+            .try_init();
+        let seconds = std::env::var("SWITCH_PROBE_SECONDS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(6);
+        // Up to 20 s for the pad to start reporting, then the sampling time.
+        let give_up = Instant::now() + Duration::from_secs(20);
+        while pads().is_empty() {
+            assert!(
+                Instant::now() < give_up,
+                "no Switch pad sent standard reports within 20 s"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        // Let the calibration reply arrive before the first sample.
+        std::thread::sleep(Duration::from_millis(500));
+        eprintln!("SAMPLING for {seconds} s");
+        let end = Instant::now() + Duration::from_secs(seconds);
+        let mut lo = [f32::MAX; 6];
+        let mut hi = [f32::MIN; 6];
+        let (mut buttons, mut samples, mut gone) = (0u32, 0u32, 0u32);
+        while Instant::now() < end {
+            match pads().first() {
+                Some((_, s)) => {
+                    let v = [
+                        s.left_x,
+                        s.left_y,
+                        s.right_x,
+                        s.right_y,
+                        s.left_trigger,
+                        s.right_trigger,
+                    ];
+                    for i in 0..6 {
+                        lo[i] = lo[i].min(v[i]);
+                        hi[i] = hi[i].max(v[i]);
+                    }
+                    buttons |= s.buttons;
+                    samples += 1;
+                }
+                None => gone += 1,
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(samples > 0, "the pad stopped reporting");
+        eprintln!("SAMPLES {samples} (without a pad: {gone})");
+        let names = ["left x", "left y", "right x", "right y", "ZL", "ZR"];
+        for (i, name) in names.iter().enumerate() {
+            eprintln!("RANGE {name:>7}: {:+.3} .. {:+.3}", lo[i], hi[i]);
+        }
+        eprintln!("BUTTONS seen: {buttons:#06x}");
+    }
 }
