@@ -5,7 +5,7 @@ set "LARP_ROOT=%~dp0"
 if "%LARP_ROOT:~-1%"=="\" set "LARP_ROOT=%LARP_ROOT:~0,-1%"
 
 if not exist "%LARP_ROOT%\game-dir.txt" (
-    echo ERROR: game-dir.txt not found. Run configure.cmd first.
+    echo ERROR: game-dir.txt not found. Run 1-Select-Game-Folder.bat first.
     pause
     exit /b 1
 )
@@ -46,13 +46,13 @@ set "LARP_PRELOAD_THREADS=medium"
 set "LARP_BYTE_VIEWS=0"
 
 echo Starting GTA VI - Larp Series S for an NVIDIA 6GB laptop GPU...
-echo stream_budget should be 1300 in options.ini.
+echo Stream budget: 1300 MB (--stream-budget 1300).
 echo Frame Generation is disabled and buffer views use the compatibility path.
 echo For a device-removal report, set LARP_D3D12_DRED=1 before running this launcher.
 echo.
 
 pushd "%LARP_ROOT%"
-powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$log = Join-Path (Join-Path $env:LARP_ROOT 'logs') ('larp-nvidia6gb-seriess-{0:yyyyMMdd-HHmmss}.log' -f (Get-Date)); Write-Host ('Log: ' + $log); & (Join-Path $env:LARP_ROOT 'bin\larp.exe') run $env:LARP_GAME_EXE --console series-s --stream-budget 1300 --execute 2>&1 | Tee-Object -FilePath $log; exit $LASTEXITCODE"
+powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$log = Join-Path (Join-Path $env:LARP_ROOT 'logs') ('larp-nvidia6gb-seriess-{0:yyyyMMdd-HHmmss}.log' -f (Get-Date)); Write-Host ('Log: ' + $log); & (Join-Path $env:LARP_ROOT 'bin\larp.exe') run $env:LARP_GAME_EXE --console series-s --stream-budget 1300 --execute 2>&1 | Tee-Object -LiteralPath $log; exit $LASTEXITCODE"
 set "RC=%ERRORLEVEL%"
 popd
 if not "%RC%"=="0" pause
