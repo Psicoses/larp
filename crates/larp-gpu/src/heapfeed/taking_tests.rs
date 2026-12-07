@@ -494,3 +494,38 @@ fn overlapping_announcements_with_late_takers_all_arrive() {
         assert!(card == now, "the copies in the queue's order are not the title's bytes");
     }
 }
+
+/// Two queues go back and forth: after the first ones no drain makes another,
+/// the room one grew to is kept, and none is kept with its copies, or with
+/// more room than [`QUEUE_KEPT`].
+#[test]
+fn a_drained_queue_is_used_again() {
+    let mut feed = Feed::new();
+    let (unfinished, spare) = (Unfinished::new(), Spare::new());
+    let title = title(MIB, 7);
+    let (made, upload) = fake::arena();
+    let mut made = Some(made);
+    let mut seen = Vec::new();
+    for round in 0..8 {
+        // Apart from each other, so that they are not joined.
+        for i in 0..3 {
+            queue(&mut feed, &title, i * 64, i * 64 + 16, made.take()).ok().unwrap().take();
+        }
+        let queued = feed.drain(&unfinished, spare.take(), 0);
+        assert_eq!(queued.len(), 3, "round {round}");
+        assert!(feed.queued.is_empty() && feed.queued.capacity() >= QUEUE_ROOM);
+        let held = upload.references.load(SeqCst);
+        seen.push(feed.queued.as_ptr());
+        spare.give(queued);
+        assert!(upload.references.load(SeqCst) < held, "a spare queue holds upload memory");
+    }
+    // The feed's first queue, made with no room, is not kept; then two are.
+    assert_ne!(seen[0], seen[1]);
+    assert!(seen.windows(3).all(|w| w[0] == w[2]), "{seen:?}");
+
+    let spare = Spare::new();
+    spare.give(Vec::with_capacity(QUEUE_KEPT));
+    assert!(spare.take().capacity() >= QUEUE_KEPT);
+    spare.give(Vec::with_capacity(QUEUE_KEPT + 1));
+    assert_eq!(spare.take().capacity(), QUEUE_ROOM);
+}

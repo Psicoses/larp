@@ -250,9 +250,49 @@ struct Feed {
     follow: Follow,
 }
 
-/// Room made ahead for the next copies when the queue is taken, with the lock
-/// not held: a frame queues some thousands.
+/// Room a new queue is made with, the feed's lock not held: a frame queues
+/// some thousands.
 const QUEUE_ROOM: usize = 2048;
+
+/// The most room a queue is kept with ([`Spare`]): one burst's is not held on
+/// to.
+const QUEUE_KEPT: usize = 8 * QUEUE_ROOM;
+
+/// The queue the last submission is done with, empty, to be the next one: the
+/// feed goes back and forth between two, and a submission makes none. It keeps
+/// the room it grew to, up to [`QUEUE_KEPT`].
+struct Spare(Mutex<Vec<Queued>>);
+
+static SPARE: Spare = Spare::new();
+
+impl Spare {
+    const fn new() -> Spare {
+        Spare(Mutex::new(Vec::new()))
+    }
+
+    /// An empty queue with room. Asked with the feed's lock not held.
+    fn take(&self) -> Vec<Queued> {
+        let spare = std::mem::take(&mut *self.0.lock().unwrap_or_else(|e| e.into_inner()));
+        // None there: the first ones, or two submissions at once.
+        if spare.capacity() == 0 { Vec::with_capacity(QUEUE_ROOM) } else { spare }
+    }
+
+    /// `queue` is done with: what is left in it is dropped, its room kept.
+    fn give(&self, mut queue: Vec<Queued>) {
+        queue.clear();
+        // Less room: the feed's first queue, made with none.
+        if (QUEUE_ROOM..=QUEUE_KEPT).contains(&queue.capacity()) {
+            let mut spare = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            // The one there before is dropped with the lock let go.
+            std::mem::swap(&mut *spare, &mut queue);
+        }
+    }
+}
+
+/// A queue from [`take_for_send`] is done with, its copies sent.
+pub(crate) fn give_back(queue: Vec<Queued>) {
+    SPARE.give(queue);
+}
 
 static FEED: Mutex<Feed> = Mutex::new(Feed::new());
 
@@ -1920,12 +1960,15 @@ fn take_queued_pieces<T>(
 
 /// Drains queued fed-heap copies for submission `number` so `Host::submit`
 /// can batch them with disjoint `small_send` copies in one `copy_send` call.
+/// The queue comes back by [`give_back`].
 pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
     let (queued, buffer) = {
-        let next = Vec::with_capacity(QUEUE_ROOM);
+        let next = SPARE.take();
         let mut feed = feed();
         let queued = feed.drain(&UNFINISHED, next, number);
         if queued.is_empty() {
+            drop(feed);
+            SPARE.give(queued);
             return None;
         }
         let heap = feed.heap.as_ref()?;
@@ -1942,11 +1985,13 @@ pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)
 /// pieces taken by `number`. The submission's queue goes behind them where
 /// its lists are sent (`Host::behind_copies`).
 pub(crate) fn send(host: &crate::host::Host, number: u64) {
-    let (queued, buffer) = {
-        let next = Vec::with_capacity(QUEUE_ROOM);
+    let (mut queued, buffer) = {
+        let next = SPARE.take();
         let mut feed = feed();
         let queued = feed.drain(&UNFINISHED, next, number);
         if queued.is_empty() {
+            drop(feed);
+            SPARE.give(queued);
             return;
         }
         let Some(heap) = &feed.heap else { return };
@@ -1971,11 +2016,12 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) {
     host.copy_send_refs(number, &copies);
     // A buffer of its own is kept until this submission has finished (its
     // queue ran behind the copy); an arena's piece by its arena.
-    for q in queued {
+    for q in queued.drain(..) {
         if q.arena.is_none() {
             crate::host::retire(q.buffer);
         }
     }
+    SPARE.give(queued);
 }
 
 #[cfg(test)]
