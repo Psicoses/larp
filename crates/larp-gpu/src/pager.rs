@@ -829,27 +829,52 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
     // slots of the small chunks (4 KiB each, summed in 32 bits) by the 64
     // KiB pages they would fill together.
     let (mut slots, mut blocks) = (0u32, 0u64);
-    for i in 0..count {
-        let s = size(i);
-        // A chunk whose size overflows the estimate is refused: the wrapping
-        // arithmetic below would fold it to a small estimate that passes the
-        // budget gate, and a block (or slots) of no bytes handed out. The
-        // 64 KiB rounding is the widest add here, so after the guard a size
-        // of at most u64::MAX - 0xFFFF rounds to the same value with or
-        // without it, and the small branch's own add of 4095 is narrower.
+    // The sizes are read once, so the value the estimate guards is the one
+    // the hand-out below takes.
+    let sizes: Vec<u64> = (0..count).map(&size).collect();
+    for &s in &sizes {
+        // A chunk whose size overflows the estimate is refused: the arithmetic
+        // below would fold it to a small estimate that passes the budget gate,
+        // and a block (or slots) of no bytes handed out. The 64 KiB rounding
+        // is the widest add here, so after the guard a size of at most
+        // u64::MAX - 0xFFFF rounds to the same value with or without it, and
+        // the small branch's own add of 4095 is narrower.
         let Some(asked) = s.checked_add(0xFFFF) else {
             t.starve();
             refuse(REFUSED_BUDGET, s);
             return false;
         };
+        // Individually valid chunks can still overflow the accumulators, so
+        // they are added checked: a map whose estimate overflows is refused
+        // rather than handed out on a folded estimate.
         if s.wrapping_add(4095) < 0x10000 {
-            slots = slots.wrapping_add((s.wrapping_add(4095) & 0xF000) as u32);
+            let Some(n) = slots.checked_add((s.wrapping_add(4095) & 0xF000) as u32) else {
+                t.starve();
+                refuse(REFUSED_BUDGET, s);
+                return false;
+            };
+            slots = n;
         } else {
-            blocks = blocks.wrapping_add(asked & !0xFFFF);
+            let Some(n) = blocks.checked_add(asked & !0xFFFF) else {
+                t.starve();
+                refuse(REFUSED_BUDGET, s);
+                return false;
+            };
+            blocks = n;
         }
     }
-    let total = blocks.wrapping_add(u64::from(slots.wrapping_add(0xFFFF) & 0xFFFF_0000));
-    if t.used().wrapping_add(total) > t.budget() {
+    // The slots folded up to whole 64 KiB pages, then the blocks: the fold is
+    // done in 64 bits (a u32 of slots cannot overflow it) and the sum with the
+    // blocks is checked, so an overflowing estimate is refused rather than
+    // wrapped into the gate.
+    let folded = (u64::from(slots) + 0xFFFF) & !0xFFFF;
+    let Some(total) = blocks.checked_add(folded) else {
+        t.starve();
+        refuse(REFUSED_BUDGET, u64::MAX);
+        return false;
+    };
+    // An estimate that overflows the used count is no less over the budget.
+    if t.used().checked_add(total).map_or(true, |sum| sum > t.budget()) {
         t.starve();
         refuse(REFUSED_BUDGET, total);
         return false;
@@ -860,8 +885,7 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
         return false;
     };
     let mut done = 0;
-    for i in 0..count {
-        let s = size(i);
+    for (i, &s) in sizes.iter().enumerate() {
         let gpu = i >= virtuals;
         let at = if s < BIG {
             st.slots(&t, slots_for(s), gpu)
@@ -876,8 +900,7 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
     if done < count {
         // What was handed out goes back, the last first; the title's count
         // keeps only what its small pages did.
-        for i in (0..done).rev() {
-            let s = size(i);
+        for (i, &s) in sizes.iter().enumerate().take(done).rev() {
             // SAFETY: as above.
             let at = unsafe { chunk(map, i).add(1).read_unaligned() } as usize;
             if s < BIG {
@@ -890,8 +913,7 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
         add(REFUSED_MAPS, 1);
         return false;
     }
-    for i in 0..count {
-        let s = size(i);
+    for (i, &s) in sizes.iter().enumerate() {
         let gpu = i >= virtuals;
         if s >= BIG {
             t.set_used(t.used().wrapping_add(round64k(s)));
@@ -1496,6 +1518,7 @@ mod tests {
     /// at +0 and the physical count at +1 (one byte each), the chunks from
     /// +16 as `{source, destination, size}`.
     fn test_map(sizes: &[u64]) -> Box<[u8]> {
+        assert!(!sizes.is_empty() && sizes.len() <= u8::MAX as usize, "the header counts chunks in one byte");
         let mut map = vec![0u8; 16 + 24 * sizes.len()].into_boxed_slice();
         map[0] = 0;
         map[1] = sizes.len() as u8;
@@ -1618,6 +1641,48 @@ mod tests {
         // starved flag is never set.
         assert_eq!(T_USED.load(Relaxed), 0);
         assert_eq!(T_STARVED.load(Relaxed), 1);
+    }
+
+    /// A map of two chunks whose sizes fold the estimate to zero: the first
+    /// overflows the 64 KiB rounding on its own, and the second's 64 KiB is
+    /// what the first's wrapped sum leaves. Both are refused at the estimate:
+    /// the starved flag is set, nothing is handed out, and the refusal is
+    /// counted for the budget (not for room in the arena).
+    #[test]
+    fn alloc_map_refuses_aggregate_overflow() {
+        let _serial = serial_test();
+        for &first in &[u64::MAX - 0xFFFF, u64::MAX] {
+            T_USED.store(0, Relaxed);
+            T_BUDGET.store(u64::MAX, Relaxed);
+            T_STARVED.store(0, Relaxed);
+            let budget_before = FRAME[REFUSED_BUDGET].load(Relaxed);
+            let room_before = FRAME[REFUSED_ROOM].load(Relaxed);
+            let mut map = test_map(&[first, 0x10000]);
+            // SAFETY: the map the test owns: a live header and its two chunks.
+            assert!(!unsafe { alloc_map(map.as_mut_ptr()) }, "the map of {first:#x} and 0x10000 was handed out");
+            assert_eq!(T_STARVED.load(Relaxed), 1, "the map of {first:#x} and 0x10000");
+            assert_eq!(T_USED.load(Relaxed), 0, "the map of {first:#x} and 0x10000");
+            assert_eq!(FRAME[REFUSED_BUDGET].load(Relaxed), budget_before + 1);
+            assert_eq!(FRAME[REFUSED_ROOM].load(Relaxed), room_before);
+        }
+    }
+
+    /// The budget comparison's own overflow: a title already near the top of
+    /// the 64-bit range and a 64 KiB chunk. `used + total` wraps to a small
+    /// number that sits under any budget, so the map is handed out; checked,
+    /// the sum overflows and the map is refused (the starved flag, nothing
+    /// handed out, the count unmoved).
+    #[test]
+    fn alloc_map_refuses_when_the_budget_sum_overflows() {
+        let _serial = serial_test();
+        T_USED.store(u64::MAX - 0x1000, Relaxed);
+        T_BUDGET.store(u64::MAX, Relaxed);
+        T_STARVED.store(0, Relaxed);
+        let mut map = test_map(&[0x10000]);
+        // SAFETY: the map the test owns: a live header and its chunk.
+        assert!(!unsafe { alloc_map(map.as_mut_ptr()) });
+        assert_eq!(T_STARVED.load(Relaxed), 1);
+        assert_eq!(T_USED.load(Relaxed), u64::MAX - 0x1000);
     }
 
     #[test]
