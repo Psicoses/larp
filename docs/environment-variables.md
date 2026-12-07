@@ -14,9 +14,9 @@
 | `larp.exe lib-exports "<lib.lib>" [--list]` | Lists the `dll!export` pairs an import library describes. |
 | `larp.exe shader-info [<paths>...] [--verbose] [--disasm]` | Finds shader containers in files or directories (also inside engine archives, if uncompressed) and reports their layout. With no path, the game directory (`LARP_GAME_DIR`). `--disasm` also lists the decoded native instructions. |
 | `larp.exe translate [<paths>...] [--validate] [--pipelines] [--list] [--jobs <n>]` | Runs every shader found (containers, SGD5 files) through the translator and reports what it cannot handle yet. With no path, the game directory (`LARP_GAME_DIR`). `--validate` checks the emitted DXIL with `dxil.dll`'s validator; `--pipelines` also creates a host D3D12 pipeline for each emitted shader; `--jobs <n>` sets the worker threads (default: every logical core). |
-| `larp.exe nv-profile` | Shows the current NVIDIA driver shader heap (`0x001ABC0F`) setting for `larp.exe` (no Admin needed). |
+| `larp.exe nv-profile` | Shows the current NVIDIA driver shader heap (`0x001ABC0F`) setting for `larp.exe` (no Admin needed). Windows only. |
 | `larp.exe nv-profile --mb 2048` *(or `1024`)* | Creates/updates the `"Larp (shader heap)"` NVIDIA driver profile (run from **Administrator** PowerShell/CMD). |
-| `larp.exe nv-profile --remove` | Removes the `"Larp (shader heap)"` NVIDIA profile (requires Administrator). |
+| `larp.exe nv-profile --remove` | Removes the `"Larp (shader heap)"` NVIDIA profile (requires Administrator). It cannot be combined with `--mb` or `--exe`. |
 | `larp.exe nv-profile --exe <name>` | Adds another executable name to the `"Larp (shader heap)"` profile, beside `larp.exe`. |
 | `larp.exe zip-logs` | Bundles the `*.log` files from `logs/` and `bin/logs/` (kept under those paths in the archive, so two `play.log` files stay apart), `options.ini`, `controls.ini`, `crashes.log`, and `settings.ini` into `larp-logs-<timestamp>.zip` with your Windows username stripped out. The zip goes to `Larp\logs\` when that folder exists, otherwise to the package root (`Larp\`). |
 | `larp.exe config` | Displays active `LARP_GAME_DIR`, `LARP_CACHE_DIR`, and `LARP_DATA_DIR` paths. |
