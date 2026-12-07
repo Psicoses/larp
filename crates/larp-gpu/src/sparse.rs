@@ -60,12 +60,14 @@
 //! Lock order: [`SPARSE`] is taken under any of `crate::rt`'s locks (a span dropped with a
 //! structure's record, a range of the positions' pool, what a top level holds or what a heap
 //! slot shows, under the lock of what held it) and under `crate::pieces`' state (a piece's
-//! span taken and dropped), never before one; under it only the heaps'
-//! lock is taken (a chunk's piece taken or given back), and under that the list of what was
-//! made (`crate::made`, a new heap). A buffer's `taking` lock (held while pieces are made for
-//! its chunks, [`fill`]) is taken with no registry lock held and never under [`SPARSE`]; under
-//! it [`SPARSE`] and the heaps' lock are taken. The submission lock is held around
-//! [`send`] and never taken under [`SPARSE`]; nothing is retired under it.
+//! span taken and dropped), never before one; under it only a heap kind's pool lock is taken
+//! (a chunk's piece given back). A buffer's `taking` lock (held while pieces are made for its
+//! chunks, [`fill`]) is taken with no registry lock held and never under [`SPARSE`]; under it
+//! [`SPARSE`] is taken and let go again to check the claim, and pieces are made with
+//! [`SPARSE`] not held: `crate::heaps`' `MAKING` lock of the kind (one heap made at a time per
+//! kind), under that the kind's pool lock, and the list of what was made (`crate::made`, a new
+//! heap). `MAKING` is never taken under [`SPARSE`] or under a pool lock. The submission lock
+//! is held around [`send`] and never taken under [`SPARSE`]; nothing is retired under it.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
