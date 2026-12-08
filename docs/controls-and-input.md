@@ -142,3 +142,17 @@ Enhanced `larp.exe` loads `.dll` and `.asi` mods natively at startup — no `xin
    - **ViceHook plugins:** a mods folder with `ViceHook.dll` in it is a ViceHook plugin folder. ViceHook loads **every** `.asi` beside it itself (its plugins, such as ViceMenu or Kerosene), from a copy in `%TEMP%` so that Insert can reload them. ViceHook hooks `GetModuleFileName` so that each copy still reports its path in the mods folder, and a plugin finds the files beside its `.asi` there. If that hook cannot be enabled, ViceHook loads the plugins in place instead. So once ViceHook has loaded, larp leaves those `.asi` files to it instead of loading them a second time. If `ViceHook.dll` fails to load, larp loads them itself, as without ViceHook. To have a standalone `.asi` trainer loaded by larp alone, put it in another mods folder, such as `%LOCALAPPDATA%\larp\mods`.
 3. **Z-ROX Controller Hold (`LARP_TRAINER=1`):** When `LARP_TRAINER=1` is set, `larp.exe` maps the shared Z-ROX memory page (`0x5A52_4F58_0000`) so navigating the Z-ROX menu on a gamepad pauses D-Pad / A / B / LB / RB inputs in-game automatically.
 4. Set `$env:LARP_NO_MODS = '1'` if you want to temporarily boot with all mods disabled.
+
+### Sharing mods on Linux / Proton
+
+LARP also searches `%LOCALAPPDATA%\larp\mods` after `<larp-root>\mods` and `<exe-dir>\mods`. Builds using the same Wine/Proton prefix share this folder. For different prefixes, link each prefix's folder to the same directory on Linux. For example, with the game stopped, replace the paths below with your existing shared mods directory and the prefix used to launch LARP:
+
+```bash
+shared="/absolute/path/to/shared-mods"
+prefix="/absolute/path/to/prefix"  # Steam compatdata's pfx directory, if using Steam
+local="$prefix/drive_c/users/steamuser/AppData/Local/larp"
+mkdir -p "$local"
+ln -sT "$shared" "$local/mods"
+```
+
+Repeat for each prefix. `steamuser` is common in Proton; use the actual Windows user and `%LOCALAPPDATA%` path for your prefix if different. If `mods` already exists, preserve or move its contents before creating the link; the command will not replace it. All linked prefixes can load the same DLLs and ASIs, so only share mods you trust. The shared directory must be accessible inside the Proton container. `LARP_NO_MODS=1` disables LARP's directory-based mod loading.
