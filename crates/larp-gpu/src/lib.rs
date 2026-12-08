@@ -130,6 +130,7 @@ mod texlevels;
 mod tdr;
 mod texture;
 mod titleviews;
+mod vrs;
 pub mod planes;
 pub mod renodx;
 mod stall;
