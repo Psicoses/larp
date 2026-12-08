@@ -260,9 +260,9 @@ pub fn ask(count: u32) -> u32 {
     wanted().1
 }
 
-/// What [`ask`] takes for the automatic count: the fewest generated
-/// frames that bring the title's own rate up to the frame-rate target
-/// ([`crate::frame::target_rate`]), followed as the title's rate moves.
+/// What [`ask`] takes for the automatic count: the most generated frames
+/// that keep the pictures shown within the target ([`auto_target`]),
+/// followed as the title's own rate moves. The title is never held.
 pub const AUTO: u32 = 6;
 
 /// The automatic count in use (1 until the first measure).
@@ -274,33 +274,67 @@ pub fn auto() -> bool {
 }
 
 /// The automatic count for the title at `title_fps` against `target`
-/// frames a second, from `current`, within 1..=`most`: the fewest
-/// pictures to each frame that reach the target, with a margin each way
-/// so a rate near a step does not switch back and forth.
+/// pictures a second, from `current`, within 1..=`most`: the most pictures
+/// to each frame that stay within the target, since a display or stream
+/// that shows at most `target` drops what comes faster. A margin each way
+/// keeps a rate near a step from switching back and forth.
 fn auto_pick(title_fps: f32, target: f32, current: u32, most: u32) -> u32 {
     let most = most.max(1);
     let current = current.clamp(1, most);
     if !(title_fps > 0.0) || !(target > 0.0) {
         return current;
     }
-    // Up while the count in use falls more than 5% short of the target.
+    let shown = |each: u32| title_fps * ((each + 1) as f32);
     let mut each = current;
-    while each < most && title_fps * ((each + 1) as f32) < target * 0.95 {
-        each += 1;
+    // Down while the count in use goes over the target by more than 3%.
+    while each > 1 && shown(each) > target * 1.03 {
+        each -= 1;
     }
     if each != current {
         return each;
     }
-    // Down while one fewer would still clear the target by 8%.
-    while each > 1 && title_fps * each as f32 >= target * 1.08 {
-        each -= 1;
+    // Up while one more would still stay 3% under it.
+    while each < most && shown(each + 1) <= target * 0.97 {
+        each += 1;
     }
     each
 }
 
+/// The pictures a second the automatic count aims for: `LARP_FRAME_RATE`
+/// where set, else the refresh rate of the display the swap chain is on,
+/// else 60.
+fn auto_target(swap_chain: &IDXGISwapChain3) -> f32 {
+    static DISPLAY: AtomicU32 = AtomicU32::new(0);
+    static ASKED_DISPLAY: Once = Once::new();
+    if let Some(rate) = crate::frame::target_rate() {
+        return rate as f32;
+    }
+    ASKED_DISPLAY.call_once(|| DISPLAY.store(display_rate(swap_chain).unwrap_or(0), Relaxed));
+    match DISPLAY.load(Relaxed) {
+        0 => 60.0,
+        rate => rate as f32,
+    }
+}
+
+/// The refresh rate of the display that holds most of the swap chain's
+/// window, by its output's current mode.
+fn display_rate(swap_chain: &IDXGISwapChain3) -> Option<u32> {
+    use windows::Win32::Graphics::Gdi::{DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW};
+    // SAFETY: plain queries on live objects; `mode` is sized as the call asks.
+    unsafe {
+        let output = swap_chain.GetContainingOutput().ok()?;
+        let desc = output.GetDesc().ok()?;
+        let mut mode = DEVMODEW { dmSize: std::mem::size_of::<DEVMODEW>() as u16, ..Default::default() };
+        EnumDisplaySettingsW(windows::core::PCWSTR(desc.DeviceName.as_ptr()), ENUM_CURRENT_SETTINGS, &mut mode)
+            .as_bool()
+            .then_some(mode.dmDisplayFrequency)
+            .filter(|&hz| (24..=1000).contains(&hz))
+    }
+}
+
 /// Measures the title's rate over windows of a second at each of its
 /// presents and moves [`AUTO_EACH`] when two windows running agree.
-fn auto_tick(most: u32) {
+fn auto_tick(most: u32, swap_chain: &IDXGISwapChain3) {
     struct Meter {
         since: Option<Instant>,
         frames: u32,
@@ -327,7 +361,7 @@ fn auto_tick(most: u32) {
         return;
     }
     let current = AUTO_EACH.load(Relaxed);
-    let target = crate::frame::target_rate() as f32;
+    let target = auto_target(swap_chain);
     let pick = auto_pick(fps, target, current, most);
     if pick == current {
         m.pending = None;
@@ -1838,20 +1872,23 @@ fn evaluation_failure(result: u32) -> String {
 
 #[cfg(test)]
 #[test]
-fn auto_pick_reaches_the_target_with_the_fewest() {
-    // 26 fps to 60: 2x is 52, 3x 78.
-    assert_eq!(auto_pick(26.0, 60.0, 1, 5), 2);
-    // 32 fps: 2x clears 60.
-    assert_eq!(auto_pick(32.0, 60.0, 1, 5), 1);
-    // 13 fps: 5x is 65.
-    assert_eq!(auto_pick(13.0, 60.0, 1, 5), 4);
+fn auto_pick_stays_within_the_target() {
+    // 26 fps to 60: 2x is 52; 3x would be 78.
+    assert_eq!(auto_pick(26.0, 60.0, 1, 5), 1);
+    assert_eq!(auto_pick(26.0, 60.0, 2, 5), 1);
+    // 19 fps: 3x is 57.
+    assert_eq!(auto_pick(19.0, 60.0, 1, 5), 2);
+    // 10 fps: 5x is 50; 6x would be 60, over 58.2.
+    assert_eq!(auto_pick(10.0, 60.0, 1, 5), 4);
+    // 144 Hz at 40 fps: 3x is 120; 4x would be 160.
+    assert_eq!(auto_pick(40.0, 144.0, 1, 5), 2);
     // Within what the generator offers.
-    assert_eq!(auto_pick(10.0, 60.0, 1, 3), 3);
-    // No flapping near a step: 3x at 29 fps stays (2x would be 58).
-    assert_eq!(auto_pick(29.0, 60.0, 2, 5), 2);
-    // Down once one fewer clears the target well: 3x at 34 fps to 2x.
-    assert_eq!(auto_pick(34.0, 60.0, 2, 5), 1);
-    // Nothing measured keeps the count.
+    assert_eq!(auto_pick(8.0, 60.0, 1, 3), 3);
+    // No flapping near a step: 3x at 20.4 fps (61.2) stays.
+    assert_eq!(auto_pick(20.4, 60.0, 2, 5), 2);
+    assert_eq!(auto_pick(20.4, 60.0, 1, 5), 1);
+    // At least one generated frame; nothing measured keeps the count.
+    assert_eq!(auto_pick(70.0, 60.0, 1, 5), 1);
     assert_eq!(auto_pick(0.0, 60.0, 3, 5), 3);
 }
 
@@ -2132,7 +2169,7 @@ pub(crate) fn present(
     // frame's composite is never taken for a later one's.
     let hudless = crate::hudless::presented(&shown.texture);
     if auto() {
-        auto_tick(offered_by(chosen()).unwrap_or(1));
+        auto_tick(offered_by(chosen()).unwrap_or(1), swap_chain);
     }
     let target = wanted();
     if target.1 == 0 && generated_each() == 0 {
