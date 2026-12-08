@@ -112,6 +112,8 @@ mod counted;
 #[cfg(any(feature = "host", all(test, windows)))]
 pub mod host;
 mod lower;
+mod mesh_link;
+pub use mesh_link::{StageTranslator, link_mesh_pipeline, link_mesh_pipeline_with};
 mod made;
 mod own_bits;
 mod rect;

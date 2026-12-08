@@ -126,6 +126,57 @@ pub(crate) fn host_shader_quad_masked(container: &[u8]) -> Result<HostShader, St
     translation(container, "shader-quad-mask.dxil", translate)
 }
 
+fn linked_rules(container: &[u8], signature: &[u8]) -> [u8; 32] {
+    let mut key = blake3::Hasher::new();
+    key.update(&larp_shader::emit::rules_for(container));
+    key.update(signature);
+    *key.finalize().as_bytes()
+}
+
+pub(crate) fn linked_stage(
+    container: &[u8],
+    signature: &[u8],
+    masked: bool,
+    translate: larp_shader::emit::StageTranslator,
+) -> Result<HostShader, larp_shader::ShaderError> {
+    let Some(cache) = CACHE.get() else {
+        return translate(container);
+    };
+    load_linked_stage(cache, build(), container, signature, masked, translate)
+}
+
+fn load_linked_stage(
+    cache: &Cache,
+    build: &[u8; 32],
+    container: &[u8],
+    signature: &[u8],
+    masked: bool,
+    translate: larp_shader::emit::StageTranslator,
+) -> Result<HostShader, larp_shader::ShaderError> {
+    let id = if masked {
+        "mesh-link-quad.dxil"
+    } else {
+        "mesh-link.dxil"
+    };
+    let rules = linked_rules(container, signature);
+    match cached(
+        cache,
+        id,
+        build,
+        larp_shader::emit::host_uses_wave32(),
+        larp_shader::emit::differs_by_diagnostics(container),
+        &rules,
+        container,
+        |source| translate(source).map_err(|error| error.to_string()),
+    ) {
+        Ok(shader) => Ok(shader),
+        Err(error) => {
+            tracing::debug!(%error, "mesh link: retrying without disk cache");
+            translate(container)
+        }
+    }
+}
+
 fn translation(
     container: &[u8],
     id: &'static str,
@@ -511,4 +562,52 @@ fn page_boundary_shader_cache_replays_dispatch() {
     });
     assert_eq!(counts(), (before.0 + 1, before.1 + 1), "warm dispatch must load from disk");
     std::fs::remove_dir_all(dir).expect("remove test shader cache");
+}
+
+#[test]
+fn linked_stage_cache_separates_consumers_and_reuses_entries_after_reopen() {
+    use larp_shader::emit::{StageTranslator, host::stub_ps};
+    let dir = std::env::temp_dir().join(format!(
+        "larp-mesh-link-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let source = b"test stage";
+    let read = |cache: &Cache, signature: &[u8], masked, translate: StageTranslator| {
+        load_linked_stage(cache, &[9; 32], source, signature, masked, translate)
+            .unwrap()
+            .dxil
+    };
+    let variants: [(&[u8], bool, StageTranslator); 3] = [
+        (b"pixel signature", false, |_| {
+            let mut shader = stub_ps();
+            shader.dxil = vec![1];
+            Ok(shader)
+        }),
+        (b"", false, |_| {
+            let mut shader = stub_ps();
+            shader.dxil = vec![2];
+            Ok(shader)
+        }),
+        (b"pixel signature", true, |_| {
+            let mut shader = stub_ps();
+            shader.dxil = vec![3];
+            Ok(shader)
+        }),
+    ];
+    let cache = Cache::open(&dir).unwrap();
+    for (index, (signature, masked, translate)) in variants.into_iter().enumerate() {
+        assert_eq!(read(&cache, signature, masked, translate), [index as u8 + 1]);
+    }
+    let reopened = Cache::open(&dir).unwrap();
+    for (index, (signature, masked, _)) in variants.into_iter().enumerate() {
+        assert_eq!(
+            read(&reopened, signature, masked, |_| panic!("warm entry translated")),
+            [index as u8 + 1]
+        );
+    }
+    std::fs::remove_dir_all(dir).unwrap();
 }
