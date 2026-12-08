@@ -436,7 +436,7 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
 /// Normalizes the explicit resource alignment passed to `GetResourceAllocationInfo3`:
 /// vkd3d-proton rejects 4 KiB (`0x1000`) castable texture queries when 64 KiB (`0x10000`)
 /// is required, so under Wine sub-64 KiB explicit alignments fall back to `0` (default).
-fn castable_query_alignment(alignment: u64, on_wine: bool) -> u64 {
+pub(crate) fn castable_query_alignment(alignment: u64, on_wine: bool) -> u64 {
     if on_wine && alignment != 0 && alignment < 65_536 {
         0
     } else {

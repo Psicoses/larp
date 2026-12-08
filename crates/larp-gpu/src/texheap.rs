@@ -202,3 +202,33 @@ pub(crate) fn blocks() -> Option<[u64; 3]> {
     }
     Some([count, pooled, all])
 }
+
+#[cfg(test)]
+pub(crate) fn probe_small_placement(
+    device: &windows::Win32::Graphics::Direct3D12::ID3D12Device,
+    desc: &D3D12_RESOURCE_DESC,
+    try_4k: bool,
+) -> windows::core::Result<(ID3D12Resource, u64, u32, u64)> {
+    // SAFETY: valid live device; creates an allocator for this isolated test probe and places one texture.
+    unsafe {
+        let adapter: IDXGIAdapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))?
+            .EnumAdapterByLuid(device.GetAdapterLuid())?;
+        let mut heaps = std::ptr::null_mut();
+        larp_d3d12ma_create(device.as_raw(), adapter.as_raw(), BLOCK, i32::from(try_4k), &mut heaps).ok()?;
+        let mut texture = std::ptr::null_mut();
+        let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
+        larp_d3d12ma_texture(
+            heaps,
+            device.as_raw(),
+            desc,
+            0,
+            1,
+            &mut texture,
+            &mut bytes,
+            &mut how,
+            &mut saved,
+        )
+        .ok()?;
+        Ok((ID3D12Resource::from_raw(texture), bytes, how, saved))
+    }
+}
