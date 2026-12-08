@@ -142,6 +142,17 @@ extern "system" fn create(buf: usize, init: usize) -> u64 {
     u64::from(ok)
 }
 
+/// The title's buffer byte count and the description's 16-byte extent.
+fn buffer_extent(count: u32, stride: u16, bind: u16, initial_bytes: u64) -> Option<(u32, u32)> {
+    let size = count.checked_mul(u32::from(stride & 0xFFF))?;
+    let rounded = if bind & 4 != 0 || bind & 3 != 0 {
+        size.checked_add(15)? & !15
+    } else {
+        size
+    };
+    (initial_bytes <= u64::from(size)).then_some((size, rounded))
+}
+
 /// The title's `gbuf_create_resource`, with the GPU address taken from
 /// where it is (a piece's for memory in the arena).
 ///
@@ -153,8 +164,20 @@ unsafe fn create_buffer(buf: usize, init: usize) -> bool {
     // SAFETY: by the contract, throughout.
     unsafe {
         let bind = get::<u16>(buf + 0xE);
-        let size = get::<u32>(buf + 8).wrapping_mul(u32::from(get::<u16>(buf + 0xC) & 0xFFF));
-        let rounded = if bind & 4 != 0 || bind & 3 != 0 { size.wrapping_add(15) & !15 } else { size };
+        let initial_bytes = if init != 0 && get::<u64>(init) != 0 {
+            get::<u64>(init + 8)
+        } else {
+            0
+        };
+        let Some((size, rounded)) = buffer_extent(
+            get::<u32>(buf + 8),
+            get::<u16>(buf + 0xC),
+            bind,
+            initial_bytes,
+        ) else {
+            tracing::warn!("title buffer has an overflowing extent or oversized initial data");
+            return false;
+        };
         // The description (64 bytes, as the title lays it out): a buffer of
         // `rounded` bytes, one high, deep and mip; the format, samples and
         // layout from the title's qword (twice); its flags from the bind
@@ -531,4 +554,19 @@ pub fn install(blake3_hex: &str, base: usize) -> Result<(), String> {
     }
     larp_hle::rootsize::hooked();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::buffer_extent;
+
+    #[test]
+    fn rejects_buffer_extent_overflow_before_initial_data_is_copied() {
+        // The title's count and stride are independent fields. Their product
+        // must not wrap to a small allocation before the initial bytes copy.
+        assert_eq!(buffer_extent(1 << 30, 4, 0, 0), None);
+        assert_eq!(buffer_extent(u32::MAX, 1, 4, 0), None);
+        assert_eq!(buffer_extent(1, 16, 0, 17), None);
+        assert_eq!(buffer_extent(2, 16, 4, 32), Some((32, 32)));
+    }
 }
