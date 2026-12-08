@@ -108,6 +108,8 @@ mod container;
 mod counted;
 #[cfg(any(feature = "host", all(test, windows)))]
 pub mod host;
+#[cfg(all(test, windows))]
+mod independent_loop_tests;
 mod lower;
 mod made;
 mod own_bits;
@@ -566,8 +568,7 @@ fn emit_forms(
         && matches!(native.io, crate::native::StageIo::Cs(cs) if {
             let threads = cs.threads.iter().product::<u32>();
             threads > 64 && threads.is_multiple_of(64) && cs.lds_bytes() == 0
-        }) && p.blocks.iter().enumerate().any(|(index, block)| block.exit.successors().into_iter().any(|dest| dest <= index))
-        && p.blocks.iter().any(|block| block.insts.iter().any(|inst| inst.name() == "v_readfirstlane_b32"))
+        }) && independently_counted_loop(p)
         && let Ok((paired, Some(32))) = lane_pairs(c, native, p)
     {
         return Ok(paired);
@@ -972,6 +973,66 @@ fn lane_pairs(c: &Container, native: &NativeProgram, p: &ir::Program) -> Result<
     r
 }
 
+fn independently_counted_loop(program: &ir::Program) -> bool {
+    let mut conditions = Vec::new();
+    for (index, block) in program.blocks.iter().enumerate() {
+        let ir::Exit::Branch { taken, .. } = block.exit else {
+            continue;
+        };
+        if taken > index {
+            continue;
+        }
+        let Some(branch) = block.insts.last() else {
+            continue;
+        };
+        if !matches!(branch.name(), "s_cbranch_scc0" | "s_cbranch_scc1") {
+            continue;
+        }
+        if program.blocks[taken..=index].iter().any(|body| {
+            body.insts
+                .iter()
+                .any(|inst| inst.name() == "v_readfirstlane_b32")
+        }) && let Some(condition) = branch.read(ir::Reg::Scc)
+        {
+            conditions.push(condition);
+        }
+    }
+    if conditions.is_empty() {
+        return false;
+    }
+    let definitions: std::collections::HashMap<_, _> = program
+        .blocks
+        .iter()
+        .flat_map(|block| &block.insts)
+        .flat_map(|inst| inst.writes.iter().map(move |&(_, value)| (value, inst)))
+        .collect();
+    let mut visited = std::collections::HashSet::new();
+    while let Some(condition) = conditions.pop() {
+        if !visited.insert(condition) {
+            continue;
+        }
+        let Some(inst) = definitions.get(&condition) else {
+            continue;
+        };
+        if inst.name() == "v_readfirstlane_b32" {
+            return true;
+        }
+        if inst.name().starts_with("s_cmp_")
+            || matches!(
+                inst.name(),
+                "s_mov_b32" | "s_add_u32" | "s_add_i32" | "s_sub_u32" | "s_sub_i32"
+            )
+        {
+            conditions.extend(
+                inst.reads
+                    .iter()
+                    .filter_map(|&(reg, value)| matches!(reg, ir::Reg::S(_)).then_some(value)),
+            );
+        }
+    }
+    false
+}
+
 /// The translated program, and the wave size it requires of the host.
 fn emit_program(
     c: &Container,
@@ -1235,113 +1296,4 @@ fn signature(part: &[u8]) -> Result<Vec<container::SigElement>, ShaderError> {
         });
     }
     Ok(out)
-}
-
-#[cfg(all(test, windows))]
-mod independent_loop_tests {
-    use super::*;
-    use crate::native::{ComputeIo, ResourceType, RootParam, StageIo, UsedResource};
-    const S_ENDPGM: u32 = 0xBF81_0000;
-
-    fn native_of(body: &[u32], wave64: bool, threads: u32) -> NativeProgram {
-        let mut words = vec![
-            0xBE85_0380, // s_mov_b32 s5, 0
-            0x3D << 26 | 0x02 << 18 | 8 << 6 | 2,
-            125 << 25, // s_load_dwordx4 s[8:11], s[4:5], 0
-        ];
-        words.extend_from_slice(body);
-        words.push(S_ENDPGM);
-        NativeProgram {
-            stage: HwStage::Cs,
-            wave64,
-            vgprs: 16,
-            layout: vec![
-                RootParam {
-                    root: RootType::Constants,
-                    table_offset_dwords: 0,
-                    sgprs: 4,
-                    base_register: 0,
-                    user_data: 0,
-                    slot: 0,
-                },
-                RootParam {
-                    root: RootType::Table,
-                    table_offset_dwords: 0,
-                    sgprs: 1,
-                    base_register: 0,
-                    user_data: 4,
-                    slot: 1,
-                },
-            ],
-            used: vec![UsedResource {
-                kind: ResourceType::Uav,
-                root: RootType::Table,
-                table_offset_dwords: 0,
-                lower_bound: 0,
-                stride: 0,
-                dwords: 4,
-                user_data: 4,
-                slot: 1,
-            }],
-            io: StageIo::Cs(ComputeIo {
-                rsrc2: 5 << 1, // 5 user SGPRs: s0..s4
-                threads: [threads, 1, 1],
-            }),
-            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
-        }
-    }
-
-    fn independently_looping_waves(threads: u32) -> NativeProgram {
-        let mut words = vec![
-            0x340A_0082, // v_lshlrev_b32 v5, 2, v0: output address
-            0x2C0C_0086, // v_lshrrev_b32 v6, 6, v0: console wave id
-            0x7E20_0506, // v_readfirstlane_b32 s16, v6
-            0x8011_8110, // s_add_u32 s17, s16, 1: loop count
-            0xBE92_0380, // s_mov_b32 s18, 0: iteration
-            0xBE93_107E, // s_bcnt1_i32_b64 s19, exec: wave64 lane count
-            0x360E_00BF, // v_and_b32 v7, 63, v0: console lane
-            0x7D86_0E00, // v_cmp_le_u32 vcc, s0, v7
-            0xBE8C_246A, // s_and_saveexec_b64 s[12:13], vcc
-            0xBF88_0000, // s_cbranch_execz to restore
-        ];
-        let skip = words.len() - 1;
-        let head = words.len();
-        words.extend([
-            0x4A04_0012, // v_add_nc_u32 v2, s18, v0
-            0x7E28_0502, // v_readfirstlane_b32 s20, v2
-            0x7E04_0214, // v_mov_b32 v2, s20
-            0x4A04_0413, // v_add_nc_u32 v2, s19, v2
-            0xE070_1000,
-            0x8002_0205, // buffer_store_dword v2, v5, s[8:11]
-            0x8012_8112, // s_add_u32 s18, s18, 1
-            0xBF0A_1112, // s_cmp_lt_u32 s18, s17
-        ]);
-        let back = (head as i32 - (words.len() as i32 + 1)) as i16;
-        words.push(0xBF85_0000 | u32::from(back as u16)); // s_cbranch_scc1
-        words[skip] |= (words.len() - skip - 1) as u32;
-        words.push(0xBEFE_040C); // restore EXEC
-        native_of(&words, true, threads)
-    }
-
-    #[test]
-    fn independent_wave_loops_use_exact_wave32_pairs() {
-        let bytes = container::build(&[]);
-        let container = Container::parse(&bytes).unwrap();
-        let previous = lower::TEST_HOST_WAVE32.replace(Some(true));
-        for threads in [128, 256] {
-            let native = independently_looping_waves(threads);
-            let program = ir::build(&native.code, native.wave64, native.vgprs).unwrap();
-            let shader = translate_built(&container, &native, &program).unwrap();
-            let psv = Container::parse(&shader.dxil)
-                .unwrap()
-                .part(FourCC::PSV0)
-                .unwrap()
-                .data;
-            assert_eq!(
-                u32::from_le_bytes(psv[40..44].try_into().unwrap()),
-                threads / 2
-            );
-        }
-        lower::TEST_HOST_WAVE32.set(previous);
-    }
 }
