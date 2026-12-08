@@ -584,9 +584,9 @@ pub fn old_bc7_reading() -> bool {
 
 /// Unpacks `src` (BC number `bc`, 1 and 3-7; BC2 is not supported) into
 /// `dst`, whose length gives the block count. The stream carries no size:
-/// zero padding may follow the terminal lane states. Truncation, invalid
-/// states and nonzero tails are errors. On error, earlier strips may already
-/// have been written to `dst`.
+/// bytes after the last one the lanes need are ignored, whatever they are.
+/// Truncation and invalid states are errors. On error, earlier strips may
+/// already have been written to `dst`.
 pub fn decode(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(), Error> {
     let block = match bc {
         1 | 4 => 8,
@@ -901,9 +901,9 @@ fn lanes_strip<const LANES: usize, const PER: usize, const STRIDE: usize>(
             {
                 return Err(Error("invalid lane terminal state"));
             }
-            if src[*src_pos..].iter().any(|&b| b != 0) {
-                return Err(Error("nonzero data after the stream"));
-            }
+            // Bytes after the last one the lanes need are ignored, as on
+            // main: the stream carries no size, and a source's span may end
+            // in padding that is not zero.
             return Ok(());
         }
         idle = if progress { 0 } else { idle + 1 };
@@ -2780,9 +2780,6 @@ mod tests {
             let mut records = vec![0u8; blocks * stride];
             let mut next = src.iter().copied();
             lanes(tables, widths, per, blocks, |_| next.next(), &mut records)?;
-            if next.any(|b| b != 0) {
-                return Err(Error("nonzero data after the stream"));
-            }
             let records = records.chunks_exact(stride);
             let out = dst.chunks_exact_mut(block);
             let t = tables;
@@ -3492,6 +3489,45 @@ mod tests {
             decode(6, &src, &mut got, t).unwrap();
             ref_oracle::decode(6, &src, &mut want, rt).unwrap();
             assert_eq!(got, want, "{label} BC6H all modes");
+        }
+    }
+
+    /// Bytes after the terminal lane states are ignored, whatever they are,
+    /// as on main (`decode`'s doc): a source span that ends in nonzero
+    /// padding decodes as without it, for every format, at strip boundaries,
+    /// with single- and multi-fragment streams.
+    #[test]
+    fn bytes_after_the_stream_are_ignored() {
+        let builtin = Tables::builtin().unwrap();
+        let builtin_ref = ref_oracle::RefTables::builtin().unwrap();
+        let tails: [&[u8]; 5] = [&[0], &[0xff], &[0x01, 0x00, 0x00, 0x00], &[0xa5; 7], &[0x5a; 300]];
+        for (bc, widths, per, block_bytes) in [
+            (1u8, &BC1_WIDTHS[..], 1usize, 8usize),
+            (3, &BC3_WIDTHS[..], 2, 16),
+            (4, &BC4_WIDTHS[..], 1, 8),
+            (5, &BC5_WIDTHS[..], 2, 16),
+            (6, &BC6_WIDTHS[..], 2, 16),
+            (7, &BC7_WIDTHS[..], 2, 16),
+        ] {
+            for blocks in [1usize, 255, 256, 257] {
+                let recs = valid_records_for(bc, &builtin, blocks, 0x7a11_0000 ^ u64::from(bc) ^ blocks as u64);
+                for src in [
+                    stream(&builtin_ref, widths, per, &recs),
+                    stream_multi_fragment(&builtin_ref, widths, per, &recs, 37),
+                ] {
+                    let mut plain = vec![0u8; blocks * block_bytes];
+                    decode(bc, &src, &mut plain, &builtin).unwrap();
+                    for tail in tails {
+                        let padded = [&src[..], tail].concat();
+                        let mut got = vec![0u8; blocks * block_bytes];
+                        let mut want = vec![0u8; blocks * block_bytes];
+                        assert_eq!(decode(bc, &padded, &mut got, &builtin), Ok(()), "BC{bc} {blocks} blocks, tail {tail:02x?}");
+                        ref_oracle::decode(bc, &padded, &mut want, &builtin_ref).unwrap();
+                        assert_eq!(got, plain, "BC{bc} {blocks} blocks, tail {tail:02x?}");
+                        assert_eq!(want, plain, "oracle BC{bc} {blocks} blocks, tail {tail:02x?}");
+                    }
+                }
+            }
         }
     }
 
