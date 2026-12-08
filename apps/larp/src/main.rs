@@ -219,6 +219,9 @@ enum Command {
         /// Extra executable names to include alongside `larp.exe`.
         #[arg(long = "exe", value_name = "EXE")]
         exes: Vec<String>,
+        /// Set the heap only for the executable running this command.
+        #[arg(long, requires = "mb", conflicts_with_all = ["remove", "exes"])]
+        this_exe: bool,
     },
 }
 
@@ -347,12 +350,12 @@ fn main() -> Result<()> {
         Command::ZipLogs => ziplogs::run(),
         Command::Saves { command } => saves::run(command),
         #[cfg(windows)]
-        Command::NvProfile { mb, remove, exes } => {
+        Command::NvProfile { mb, remove, exes, this_exe } => {
             let names = nvprofile::exe_names(Some(&nvprofile::own_name()), &exes);
             if remove {
                 nvprofile::remove()
             } else if let Some(mb) = mb {
-                nvprofile::install(mb, &names)
+                if this_exe { nvprofile::install_for_current_exe(mb) } else { nvprofile::install(mb, &names) }
             } else {
                 nvprofile::status(&names)
             }
@@ -364,6 +367,15 @@ fn main() -> Result<()> {
 mod tests {
     use super::{describe_game_dir, parse_budget_mb, Cli, Command};
     use clap::Parser;
+
+    #[cfg(windows)]
+    #[test]
+    fn exact_exe_heap_setup_requires_a_size_and_disallows_other_executables() {
+        let args = ["larp", "nv-profile", "--this-exe"];
+        assert!(Cli::try_parse_from(args).is_err());
+        assert!(Cli::try_parse_from(args.into_iter().chain(["--mb", "2048"])).is_ok());
+        assert!(Cli::try_parse_from(args.into_iter().chain(["--mb", "2048", "--exe", "other.exe"])).is_err());
+    }
 
     #[test]
     fn verify_defaults_to_the_environment_and_takes_flags() {
