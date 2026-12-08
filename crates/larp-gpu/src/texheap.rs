@@ -52,7 +52,6 @@ unsafe extern "C" {
         desc: *const D3D12_RESOURCE_DESC,
         state: i32,
         grow: i32,
-        small_candidate: i32,
         texture: *mut *mut c_void,
         bytes: *mut u64,
         how: *mut u32,
@@ -131,7 +130,6 @@ pub(crate) fn texture(
             desc,
             state.0,
             grow.into(),
-            small_candidate(&*desc).into(),
             &mut texture,
             &mut bytes,
             &mut how,
@@ -164,21 +162,23 @@ pub(crate) fn texture(
     Some(unsafe { ID3D12Resource::from_raw(texture) })
 }
 
+#[cfg(test)]
 fn small_candidate(desc: &D3D12_RESOURCE_DESC) -> bool {
-    let Some((bytes, block)) = crate::resource::element(desc.Format.0 as u32) else {
-        return true;
-    };
-    desc.Width
-        .div_ceil(block)
-        .checked_mul(u64::from(desc.Height).div_ceil(block))
-        .and_then(|count| count.checked_mul(bytes))
-        .is_some_and(|minimum| minimum <= 65536)
+    unsafe extern "C" {
+        fn larp_d3d12ma_small_candidate(desc: &D3D12_RESOURCE_DESC) -> i32;
+    }
+    unsafe { larp_d3d12ma_small_candidate(desc) != 0 }
 }
 
 #[test]
 fn small_alignment_counts_one_slice_not_the_array() {
     use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
     let mut desc = D3D12_RESOURCE_DESC {
+        Dimension: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
         Width: 128,
         Height: 128,
         DepthOrArraySize: 100,
@@ -189,6 +189,35 @@ fn small_alignment_counts_one_slice_not_the_array() {
     desc.Width += 1;
     assert!(!small_candidate(&desc));
     desc.Width = u64::MAX;
+    assert!(!small_candidate(&desc));
+}
+
+#[test]
+fn small_alignment_checks_volume_depth_tile_padding_and_format() {
+    use windows::Win32::Graphics::{Direct3D12::*, Dxgi::Common::*};
+    let mut desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Width: 128,
+        Height: 128,
+        DepthOrArraySize: 100,
+        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        ..Default::default()
+    };
+    assert!(!small_candidate(&desc));
+    (desc.Width, desc.Height, desc.DepthOrArraySize) = (16, 16, 4);
+    assert!(small_candidate(&desc));
+    desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    (desc.Width, desc.Height) = (513, 1);
+    assert!(!small_candidate(&desc));
+    desc.Format = DXGI_FORMAT_BC1_UNORM;
+    assert!(small_candidate(&desc));
+    desc.Format = DXGI_FORMAT_NV12;
+    assert!(!small_candidate(&desc));
+    desc.Format = DXGI_FORMAT_R1_UNORM;
     assert!(!small_candidate(&desc));
 }
 
