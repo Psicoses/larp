@@ -2639,8 +2639,14 @@ mod tests {
 
     #[test]
     fn zero_wait_budget_returns_immediately_without_blocking() {
+        static SPENT: Mutex<(u64, Duration)> = Mutex::new((u64::MAX, Duration::ZERO));
+        run_with_frame_budget(&SPENT, Duration::ZERO, 1, |_| {
+            panic!("zero budget must not enter wait closure");
+        });
+
         let p = pending("vertex", "zero_budget");
         wait_budgeted(&p, 0, Duration::ZERO);
+        assert!(p.made.get().is_none());
         assert_eq!(
             budgeted_wait(false, false, false, Some(Duration::ZERO), false),
             BudgetedWait::Wait(Duration::ZERO)
