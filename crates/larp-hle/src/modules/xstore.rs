@@ -141,19 +141,46 @@ extern "system" fn license_for_package_async(
     let ours = text(package).is_some_and(|p| p == xpackage::identifier());
     license_for(ours, block)
 }
-/// The user owns no durables: their licences are not valid.
+/// Los IDs de tienda de los complementos que el usuario posee en su cuenta de consola
+/// (`LARP_OWNED`: IDs separados por comas, tal como los nombra la tienda, por ejemplo
+/// `9PN4LLBR8RCH`, la mejora de la Edición Definitiva). Si no está configurado: ninguno, como antes.
+/// Solo los contenidos duraderos nombrados aquí reciben una licencia válida; no se concede nada
+/// por patrón ni a todos los IDs solicitados.
+fn owned_ids() -> &'static [String] {
+    static OWNED: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    OWNED.get_or_init(|| {
+        let ids: Vec<String> = std::env::var("LARP_OWNED")
+            .unwrap_or_default()
+            .split(',')
+            .map(|s| s.trim().to_ascii_uppercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        tracing::info!(owned = ?ids, "store: complementos que posee el usuario (LARP_OWNED)");
+        ids
+    })
+}
+
+/// La licencia de un contenido duradero es válida si el usuario lo posee ([`owned_ids`]). Cada
+/// ID solicitado se registra una sola vez, junto con la respuesta, para que se puedan consultar
+/// en el registro los IDs que solicita un título.
 extern "system" fn license_for_durables_async(
     _: This,
     _: Handle,
     store_id: *const c_char,
     block: *mut AsyncBlock,
 ) -> HRESULT {
-    tracing::debug!(
-        store_id = text(store_id).unwrap_or_default(),
-        "store: durable not owned"
-    );
-    license_for(false, block)
+    let id = text(store_id).unwrap_or_default();
+    let owned = owned_ids().iter().any(|o| o.eq_ignore_ascii_case(&id));
+    static SAID: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    if !said.iter().any(|s| s.eq_ignore_ascii_case(&id)) {
+        said.push(id.to_string());
+        tracing::info!(store_id = %id, owned, "store: licencia de contenido duradero solicitada");
+    }
+    drop(said);
+    license_for(owned, block)
 }
+
 extern "system" fn license_result(_: This, block: *mut AsyncBlock, out: *mut Handle) -> HRESULT {
     xasync::result(block, (&raw const LICENSE_CALL).cast(), out)
 }
