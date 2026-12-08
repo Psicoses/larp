@@ -112,6 +112,9 @@ jobs:
       - name: Test PR guardrail cache classification
         run: node --test .github/tests/pr-guardrails-cache.test.cjs
 
+      - name: Test guardrail PR selection
+        run: node --test .github/tests/pr-guardrails-association.test.cjs
+
   windows-build-test:
     name: Windows Build & Tests
     needs: hygiene
