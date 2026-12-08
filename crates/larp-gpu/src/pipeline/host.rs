@@ -846,7 +846,9 @@ impl HostPipeline {
             && stages.iter().all(|&(shader, _, quad)| translation(shader, quad).is_some_and(|stage| !stage.replaced))
         {
             let pixel = find("pixel").and_then(|ps| Some((ps.container.as_slice(), &translation(ps, quad)?.host)));
-            match larp_shader::emit::link_mesh_pipeline((&mesh.container, &mesh.translated()?.host), pixel, quad) {
+            match larp_shader::emit::link_mesh_pipeline_with(
+                (&mesh.container, &mesh.translated()?.host), pixel, quad, crate::shader_cache::linked_stage,
+            ) {
                 Ok(stages) => stages,
                 Err(error) => {
                     tracing::warn!(%error, ?shaders, "mesh output linking failed; using original stages");

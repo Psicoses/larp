@@ -72,13 +72,24 @@ pub fn link_mesh_pipeline(
     pixel: Option<(&[u8], &HostShader)>,
     quad: bool,
 ) -> Result<Option<LinkedMeshStages>, ShaderError> {
+    link_mesh_pipeline_with(mesh, pixel, quad, |source, _, _, translate| translate(source))
+}
+
+pub type StageTranslator = fn(&[u8]) -> Result<HostShader, ShaderError>;
+
+pub fn link_mesh_pipeline_with(
+    mesh: (&[u8], &HostShader),
+    pixel: Option<(&[u8], &HostShader)>,
+    quad: bool,
+    load: impl Fn(&[u8], &[u8], bool, StageTranslator) -> Result<HostShader, ShaderError>,
+) -> Result<Option<LinkedMeshStages>, ShaderError> {
     if mesh.1.stage != HwStage::Ms
         || footprint(&mesh.1.dxil).is_none_or(|bytes| bytes <= container::MESH_OUTPUT_LIMIT)
     {
         return Ok(None);
     }
     let mut consumer = Semantics::new();
-    if let Some((_, shader)) = pixel {
+    let signature = if let Some((_, shader)) = pixel {
         if shader.stage != HwStage::Ps {
             return Err(ShaderError::Malformed(
                 "mesh consumer is not a pixel shader",
@@ -94,7 +105,10 @@ pub fn link_mesh_pipeline(
                 consumer.insert((element.name.to_ascii_lowercase(), element.index));
             }
         }
-    }
+        part.data
+    } else {
+        &[]
+    };
     struct Restore(Option<Semantics>);
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -103,11 +117,9 @@ pub fn link_mesh_pipeline(
     }
     let _restore = Restore(CONSUMER.replace(Some(consumer)));
     let stage = |(source, original): (&[u8], &HostShader)| -> Result<Vec<u8>, ShaderError> {
-        let mut linked = if quad && original.stage == HwStage::Ps {
-            super::translate_quad_masked(source)?
-        } else {
-            super::translate(source)?
-        };
+        let masked = quad && original.stage == HwStage::Ps;
+        let translate: StageTranslator = if masked { super::translate_quad_masked } else { super::translate };
+        let mut linked = load(source, signature, masked, translate)?;
         let bytes = std::mem::take(&mut linked.dxil);
         linked.dxil.clone_from(&original.dxil);
         if &linked != original {
