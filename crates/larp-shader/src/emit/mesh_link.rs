@@ -133,6 +133,38 @@ mod tests {
     use super::super::{bitcode::Attr, shader::Shader};
 
     #[test]
+    fn primitive_outputs_can_push_an_exact_budget_over_the_limit() {
+        let mut info = [0u8; 52];
+        info[..4].copy_from_slice(&48u32.to_le_bytes());
+        info[16..18].copy_from_slice(&128u16.to_le_bytes());
+        info[18..20].copy_from_slice(&1u16.to_le_bytes());
+        let signature = |count: usize, mask| {
+            let mut part = vec![0; 8 + count * 32];
+            part[..4].copy_from_slice(&(count as u32).to_le_bytes());
+            part[4..8].copy_from_slice(&8u32.to_le_bytes());
+            for element in part[8..].chunks_exact_mut(32) {
+                element[24] = mask;
+            }
+            part
+        };
+        let vertices = signature(16, 15);
+        let primitives = signature(1, 1);
+        let parts: &[(&[u8; 4], &[u8])] = &[
+            (b"PSV0", &info),
+            (b"OSG1", &vertices),
+            (b"PSG1", &primitives),
+        ];
+        assert_eq!(
+            super::footprint(&super::container::build(&parts[..2])),
+            Some(32768)
+        );
+        assert_eq!(
+            super::footprint(&super::container::build(parts)),
+            Some(32768 + 128)
+        );
+    }
+
+    #[test]
     fn pixel_reads_are_remapped_not_discarded() {
         let mut shader = Shader::new(true);
         let id = shader.m.i32(2);
