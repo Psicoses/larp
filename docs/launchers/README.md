@@ -23,6 +23,20 @@ Copy the `.bat` files from this folder into the root of your `Larp\` folder, the
 
 The NVIDIA 6GB launcher is an opt-in compatibility profile for RTX 3060 Laptop, RTX 2060 6GB, and similar 6GB NVIDIA laptop GPUs. It invokes `larp.exe run` directly and sets the whole profile, by-element buffer views (`LARP_BYTE_VIEWS=0`) included. The standard `series-s.cmd` (`Larp\bin\launch.ps1`) reads `stream_budget` and `frame_rate` from `options.ini`, and clears inherited `LARP_*` variables before launching — so `stream_budget = 1300` carries only that setting over, and shell-set `LARP_*` variables never reach `series-s.cmd`; to use `LARP_BYTE_VIEWS=0` with `series-s.cmd`, add it after the cleanup block in `Larp\bin\launch.ps1` (or use this launcher / invoke `larp.exe run` directly). 8GB and 12GB cards should follow the VRAM table in the setup guide instead of using this profile.
 
+## Optional render-target alias sharing for Series X
+
+Larp can reuse host GPU memory for eligible render targets that already share memory in the title. Automatic sharing is based on the first reported GPU memory budget, which can differ from the card's advertised capacity. On v1.2.4, automatic sharing is enabled below a 10 GiB budget.
+
+On Windows with the bundled `series-x.cmd`, add the following line to `Larp\bin\launch.ps1` **after** the `Get-ChildItem env:LARP_*` cleanup block, then restart the game.
+
+```powershell
+$env:LARP_ALIAS_SHARE = '1'
+```
+
+For the launcher templates in this folder, add `set "LARP_ALIAS_SHARE=1"` alongside the other `LARP_*` settings before the `larp.exe` invocation. Remove the line and restart to restore automatic selection.
+
+In a paired v1.2.4 Windows test with an RTX 4070 Ti, Series X, 4K output, DLSS Quality, frame generation off, and a 3000 MiB streaming budget, median local VRAM fell from 10,134 to 8,721.5 MiB across the same moving route. That saved **1.38 GiB (13.9%)** of local VRAM. Shared GPU memory was 1,083 MiB with sharing off and 1,199 MiB with sharing on. Average frame rate was 26.19 and 26.26 FPS respectively. These figures describe that setup and route.
+
 ## Optional: External MFG Unlocker (RTX 20/30)
 
 RTX 40 (Ada) and RTX 50 (Blackwell) GPUs use `larp`'s built-in MFG unlocker (`LARP_MFG_UNLOCKER=1` or `F10` -> **MFG Unlocker**) without any external DLL.
