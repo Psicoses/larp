@@ -256,8 +256,88 @@ pub fn offered() -> Result<(Generator, u32), String> {
 /// any thread at any time; taken at the title's next present. What will be
 /// generated: `count` within what [`offered`] says, 0 where it offers none.
 pub fn ask(count: u32) -> u32 {
-    ASKED.store(count.min(MOST_GENERATED), Relaxed);
+    ASKED.store(if count >= AUTO { AUTO } else { count }, Relaxed);
     wanted().1
+}
+
+/// What [`ask`] takes for the automatic count: the fewest generated
+/// frames that bring the title's own rate up to the frame-rate target
+/// ([`crate::frame::target_rate`]), followed as the title's rate moves.
+pub const AUTO: u32 = 6;
+
+/// The automatic count in use (1 until the first measure).
+static AUTO_EACH: AtomicU32 = AtomicU32::new(1);
+
+/// Whether the automatic count was asked for.
+pub fn auto() -> bool {
+    ASKED.load(Relaxed) == AUTO
+}
+
+/// The automatic count for the title at `title_fps` against `target`
+/// frames a second, from `current`, within 1..=`most`: the fewest
+/// pictures to each frame that reach the target, with a margin each way
+/// so a rate near a step does not switch back and forth.
+fn auto_pick(title_fps: f32, target: f32, current: u32, most: u32) -> u32 {
+    let most = most.max(1);
+    let current = current.clamp(1, most);
+    if !(title_fps > 0.0) || !(target > 0.0) {
+        return current;
+    }
+    // Up while the count in use falls more than 5% short of the target.
+    let mut each = current;
+    while each < most && title_fps * ((each + 1) as f32) < target * 0.95 {
+        each += 1;
+    }
+    if each != current {
+        return each;
+    }
+    // Down while one fewer would still clear the target by 8%.
+    while each > 1 && title_fps * each as f32 >= target * 1.08 {
+        each -= 1;
+    }
+    each
+}
+
+/// Measures the title's rate over windows of a second at each of its
+/// presents and moves [`AUTO_EACH`] when two windows running agree.
+fn auto_tick(most: u32) {
+    struct Meter {
+        since: Option<Instant>,
+        frames: u32,
+        pending: Option<u32>,
+    }
+    static METER: Mutex<Meter> = Mutex::new(Meter { since: None, frames: 0, pending: None });
+    let mut m = held(&METER);
+    let now = Instant::now();
+    let Some(since) = m.since else {
+        m.since = Some(now);
+        return;
+    };
+    m.frames += 1;
+    let span = now - since;
+    if span < Duration::from_secs(1) {
+        return;
+    }
+    let fps = m.frames as f32 / span.as_secs_f32();
+    m.since = Some(now);
+    m.frames = 0;
+    // A window with a long stall (a load, a menu) says nothing of play.
+    if span > Duration::from_secs(3) {
+        m.pending = None;
+        return;
+    }
+    let current = AUTO_EACH.load(Relaxed);
+    let target = crate::frame::target_rate() as f32;
+    let pick = auto_pick(fps, target, current, most);
+    if pick == current {
+        m.pending = None;
+    } else if m.pending == Some(pick) {
+        m.pending = None;
+        AUTO_EACH.store(pick, Relaxed);
+        tracing::info!(title_fps = fps, target, from = current, to = pick, "frame generation: automatic count {}x", pick + 1);
+    } else {
+        m.pending = Some(pick);
+    }
 }
 
 /// Asks for a generator (1 DLSS, 2 FSR, 3 MVFG, 4 DittoSR; `None`: the
@@ -325,9 +405,12 @@ fn fsr_version() -> String {
     })
 }
 
-/// What was asked for.
+/// What was asked for: the automatic count in use where that was asked.
 fn asked() -> u32 {
-    ASKED.load(Relaxed)
+    match ASKED.load(Relaxed) {
+        AUTO => AUTO_EACH.load(Relaxed),
+        n => n.min(MOST_GENERATED),
+    }
 }
 
 /// The generator asked for, and the count asked for within what it offers.
@@ -1755,6 +1838,25 @@ fn evaluation_failure(result: u32) -> String {
 
 #[cfg(test)]
 #[test]
+fn auto_pick_reaches_the_target_with_the_fewest() {
+    // 26 fps to 60: 2x is 52, 3x 78.
+    assert_eq!(auto_pick(26.0, 60.0, 1, 5), 2);
+    // 32 fps: 2x clears 60.
+    assert_eq!(auto_pick(32.0, 60.0, 1, 5), 1);
+    // 13 fps: 5x is 65.
+    assert_eq!(auto_pick(13.0, 60.0, 1, 5), 4);
+    // Within what the generator offers.
+    assert_eq!(auto_pick(10.0, 60.0, 1, 3), 3);
+    // No flapping near a step: 3x at 29 fps stays (2x would be 58).
+    assert_eq!(auto_pick(29.0, 60.0, 2, 5), 2);
+    // Down once one fewer clears the target well: 3x at 34 fps to 2x.
+    assert_eq!(auto_pick(34.0, 60.0, 2, 5), 1);
+    // Nothing measured keeps the count.
+    assert_eq!(auto_pick(0.0, 60.0, 3, 5), 3);
+}
+
+#[cfg(test)]
+#[test]
 fn a_failed_evaluation_names_its_result() {
     assert!(
         evaluation_failure(0xBAD0_0005)
@@ -2029,6 +2131,9 @@ pub(crate) fn present(
     // here whether or not this frame is generated: a copy of an earlier
     // frame's composite is never taken for a later one's.
     let hudless = crate::hudless::presented(&shown.texture);
+    if auto() {
+        auto_tick(offered_by(chosen()).unwrap_or(1));
+    }
     let target = wanted();
     if target.1 == 0 && generated_each() == 0 {
         // Off, and nothing of ours is left.
