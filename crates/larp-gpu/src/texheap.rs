@@ -175,6 +175,97 @@ pub(crate) fn texture(
     Some(unsafe { ID3D12Resource::from_raw(texture) })
 }
 
+#[cfg(test)]
+fn small_candidate(desc: &D3D12_RESOURCE_DESC) -> bool {
+    unsafe extern "C" {
+        fn larp_d3d12ma_small_candidate(desc: &D3D12_RESOURCE_DESC) -> i32;
+    }
+    unsafe { larp_d3d12ma_small_candidate(desc) != 0 }
+}
+
+#[test]
+fn small_alignment_counts_one_slice_not_the_array() {
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
+    let mut desc = D3D12_RESOURCE_DESC {
+        Dimension: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Width: 128,
+        Height: 128,
+        DepthOrArraySize: 100,
+        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        ..Default::default()
+    };
+    assert!(small_candidate(&desc));
+    desc.Width += 1;
+    assert!(!small_candidate(&desc));
+    desc.Width = u64::MAX;
+    assert!(!small_candidate(&desc));
+}
+
+#[test]
+fn small_alignment_checks_volume_depth_tile_padding_and_format() {
+    use windows::Win32::Graphics::{Direct3D12::*, Dxgi::Common::*};
+    let mut desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Width: 128,
+        Height: 128,
+        DepthOrArraySize: 100,
+        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        ..Default::default()
+    };
+    assert!(!small_candidate(&desc));
+    (desc.Width, desc.Height, desc.DepthOrArraySize) = (16, 16, 4);
+    assert!(small_candidate(&desc));
+    desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    (desc.Width, desc.Height) = (513, 1);
+    assert!(!small_candidate(&desc));
+    desc.Format = DXGI_FORMAT_BC1_UNORM;
+    assert!(small_candidate(&desc));
+    desc.Format = DXGI_FORMAT_NV12;
+    assert!(!small_candidate(&desc));
+    desc.Format = DXGI_FORMAT_R1_UNORM;
+    assert!(!small_candidate(&desc));
+}
+
+#[test]
+#[ignore = "requires a hardware D3D12 device supporting 4 KiB alignment for this array"]
+fn eligible_array_is_actually_placed_on_small_alignment() {
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::*;
+    let host = crate::host::host().unwrap();
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Width: 32,
+        Height: 32,
+        DepthOrArraySize: 33,
+        MipLevels: 1,
+        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        ..Default::default()
+    };
+    let default = unsafe { host.device.GetResourceAllocationInfo(0, &[desc]) };
+    let made = texture(host, &desc, D3D12_RESOURCE_STATE_COMMON).unwrap();
+    let actual = unsafe { made.GetDesc() };
+    assert_eq!(actual.DepthOrArraySize, 33);
+    assert_eq!(actual.Alignment, 4096);
+    let placed = unsafe { host.device.GetResourceAllocationInfo(0, &[actual]) };
+    assert!(placed.SizeInBytes < default.SizeInBytes);
+    eprintln!(
+        "actual array: {} -> {} bytes",
+        default.SizeInBytes, placed.SizeInBytes
+    );
+}
+
 /// The bytes of the heaps on the card and, of them, those in pieces taken
 /// (the allocator's own counts); `None` before the first texture. A piece
 /// given back is free space of its heap, for the next texture: the heap
